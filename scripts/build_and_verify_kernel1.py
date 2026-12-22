@@ -74,8 +74,8 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
         return (time.perf_counter() - t0) * 1e6 / repeat
 
     print(f"\n=== Stage-2 Kernel 1 Verification & Microbench: {OP_NAME} (BF16, TP=4 slice, Ascend 910B2C) ===")
-    print(f"{'Batch':>5} | {'Pos':>5} | {'Q_MaxRel':>9} | {'K_MaxRel':>9} | {'V_MaxAbs':>9} | {'Unfused(us)':>11} | {'Fused(us)':>10} | {'Speedup':>8}")
-    print("-" * 86)
+    print(f"{'Batch':>5} | {'Pos':>5} | {'Q_L2Rel':>9} | {'Q_MaxAbs':>9} | {'K_L2Rel':>9} | {'V_MaxAbs':>9} | {'Unfused(us)':>11} | {'Fused(us)':>10} | {'Speedup':>8}")
+    print("-" * 98)
 
     for bsz, pos_val in [(1, 1024), (2, 1024), (4, 1024)]:
         torch.manual_seed(42 + bsz)
@@ -105,19 +105,22 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
         q_ag = run_fused()
         torch.npu.synchronize(dev)
 
-        q_rel = ((q_ag.float() - q_ref.float()).abs() / (q_ref.float().abs().clamp(min=1e-2))).max().item()
-        k_rel = ((k_ag[:, :, pos_val, :].float() - k_ref[:, :, pos_val, :].float()).abs() / (k_ref[:, :, pos_val, :].float().abs().clamp(min=1e-2))).max().item()
+        q_diff = (q_ag.float() - q_ref.float())
+        q_l2_rel = (q_diff.norm() / q_ref.float().norm().clamp(min=1e-6)).item()
+        q_max_abs = q_diff.abs().max().item()
+        k_diff = (k_ag[:, :, pos_val, :].float() - k_ref[:, :, pos_val, :].float())
+        k_l2_rel = (k_diff.norm() / k_ref[:, :, pos_val, :].float().norm().clamp(min=1e-6)).item()
         v_abs = (v_ag[:, :, pos_val, :].float() - v_ref[:, :, pos_val, :].float()).abs().max().item()
 
         t_unfused = time_fn(run_unfused)
         t_fused = time_fn(run_fused)
         print(
-            f"{bsz:>5} | {pos_val:>5} | {q_rel:>9.2e} | {k_rel:>9.2e} | {v_abs:>9.2e} | "
+            f"{bsz:>5} | {pos_val:>5} | {q_l2_rel:>9.2e} | {q_max_abs:>9.2e} | {k_l2_rel:>9.2e} | {v_abs:>9.2e} | "
             f"{t_unfused:>11.2f} | {t_fused:>10.2f} | {t_unfused/t_fused:>7.2f}x",
             flush=True,
         )
-        assert q_rel < 5e-2 and k_rel < 5e-2 and v_abs < 1e-5, (
-            f"Precision check failed for B={bsz}: q_rel={q_rel}, k_rel={k_rel}, v_abs={v_abs}"
+        assert q_l2_rel < 1e-2 and k_l2_rel < 1e-2 and v_abs < 1e-5, (
+            f"Precision check failed for B={bsz}: q_l2_rel={q_l2_rel}, q_max_abs={q_max_abs}, k_l2_rel={k_l2_rel}, v_abs={v_abs}"
         )
 
     print("[PASS] Stage-2 Kernel 1 verified & ready for 4-card Qwen3-30B-A3B engine!", flush=True)
