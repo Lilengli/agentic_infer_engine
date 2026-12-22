@@ -61,13 +61,17 @@ def load_custom_kernels(manifest_path: Optional[str] = None, verbose: bool = Fal
                 }
             ]
 
+        # 1. Load all custom libcust_opapi.so libraries with distinct SONAMEs into RTLD_GLOBAL
         for idx, entry in enumerate(ops_list):
             _load_unique_opapi(entry.get("opapi_so", ""), idx)
-            pybind_so = entry.get("pybind_so", "")
-            if pybind_so and Path(pybind_so).is_file():
-                spec = importlib.util.spec_from_file_location("kernel_gen_ops", pybind_so)
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
+
+        # 2. Load the combined pybind extension (last entry exports all custom ops!)
+        combined_so = meta.get("combined_pybind_so") or ops_list[-1].get("pybind_so", "")
+        if combined_so and Path(combined_so).is_file():
+            spec = importlib.util.spec_from_file_location("kernel_gen_ops", combined_so)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            for entry in ops_list:
                 for fn_name in entry.get("exports", []):
                     if hasattr(mod, fn_name):
                         _CUSTOM_KERNELS[fn_name] = getattr(mod, fn_name)

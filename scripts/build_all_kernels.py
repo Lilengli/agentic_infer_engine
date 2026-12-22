@@ -147,6 +147,7 @@ def main() -> int:
     )
     p.add_argument("--work-dir", type=Path, default=Path("/tmp/musmith_ops_build"))
     p.add_argument("--skip-compile", action="store_true")
+    p.add_argument("--only-op", type=str, default="", help="Recompile only this op name (reuse others)")
     p.add_argument("--device", type=int, default=0)
     p.add_argument("--worker", action="store_true")
     p.add_argument("--manifest", type=str, default="")
@@ -184,21 +185,25 @@ def main() -> int:
     from framework.task_object import TaskObject
 
     task_list = []
+    compile_list = []
     task_map = {}
     for op_name, _ in OPS_SPEC:
         src_task = ROOT / "csrc" / op_name
         dst_task = args.work_dir / "tasks" / "level2" / "Fusion" / op_name
-        if not args.skip_compile:
+        need_compile = (not args.skip_compile) and (not args.only_op or args.only_op == op_name)
+        if need_compile:
             if dst_task.exists():
                 shutil.rmtree(dst_task)
             shutil.copytree(src_task, dst_task)
         t = TaskObject(str(dst_task.resolve()), sample_id=0)
         task_list.append(t)
+        if need_compile:
+            compile_list.append(t)
         task_map[op_name] = t
 
-    if not args.skip_compile:
-        print(f"[build] Compiling {len(task_list)} Ascend C ops in parallel...", flush=True)
-        batch_compile(task_list)
+    if compile_list:
+        print(f"[build] Compiling {len(compile_list)} Ascend C op(s) in parallel...", flush=True)
+        batch_compile(compile_list)
 
     all_ok = True
     for op_name, _ in OPS_SPEC:
