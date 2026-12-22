@@ -1,0 +1,325 @@
+"""48-layer Qwen3-30B-A3B TP=4 Model (Specialized for Scenario 1: B=1..4)."""
+
+from __future__ import annotations
+
+from typing import Optional
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .attention import (
+    RotaryEmbedding,
+    apply_rotary_pos_emb,
+    decode_attention,
+    fused_add_rms_norm,
+    prefill_attention,
+    rms_norm,
+)
+from .config import Qwen3MoEConfig
+from .dist_utils import DistContext, all_gather_concat, all_reduce_sum
+from .kv_cache import StaticKVCache
+from .moe import SpecializedQwen3MoE
+
+
+class Qwen3MoELayer(nn.Module):
+    def __init__(
+        self,
+        layer_idx: int,
+        cfg: Qwen3MoEConfig,
+        ctx: DistContext,
+        dtype: torch.dtype,
+        attn_backend: str = "auto",
+        moe_decode_impl: str = "compact_bmm",
+    ) -> None:
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.cfg = cfg
+        self.ctx = ctx
+        self.attn_backend = attn_backend
+
+        tp = ctx.world_size
+        assert cfg.num_attention_heads % tp == 0
+        assert cfg.num_key_value_heads % tp == 0
+
+        self.local_q_heads = cfg.num_attention_heads // tp
+        self.local_kv_heads = cfg.num_key_value_heads // tp
+        self.head_dim = cfg.head_dim
+        self.q_local_dim = self.local_q_heads * self.head_dim
+        self.kv_local_dim = self.local_kv_heads * self.head_dim
+        self.eps = cfg.rms_norm_eps
+
+        dev = ctx.device
+        # LayerNorms
+        self.input_layernorm_weight = nn.Parameter(
+            torch.empty(cfg.hidden_size, dtype=dtype, device=dev), requires_grad=False
+        )
+        self.post_attention_layernorm_weight = nn.Parameter(
+            torch.empty(cfg.hidden_size, dtype=dtype, device=dev), requires_grad=False
+        )
+
+        # Fused QKV & col-sharded O projection
+        self.wqkv = nn.Parameter(
+            torch.empty(
+                (self.q_local_dim + 2 * self.kv_local_dim, cfg.hidden_size),
+                dtype=dtype,
+                device=dev,
+            ),
+            requires_grad=False,
+        )
+        self.wo = nn.Parameter(
+            torch.empty((cfg.hidden_size, self.q_local_dim), dtype=dtype, device=dev),
+            requires_grad=False,
+        )
+
+        # Qwen3 per-head Q/K RMSNorm
+        self.q_norm_weight = nn.Parameter(
+            torch.empty(self.head_dim, dtype=dtype, device=dev), requires_grad=False
+        )
+        self.k_norm_weight = nn.Parameter(
+            torch.empty(self.head_dim, dtype=dtype, device=dev), requires_grad=False
+        )
+
+        # TP=4 Specialized MoE
+        self.moe = SpecializedQwen3MoE(
+            hidden_size=cfg.hidden_size,
+            moe_intermediate_size=cfg.moe_intermediate_size,
+            num_experts=cfg.num_experts,
+            top_k=cfg.num_experts_per_tok,
+            norm_topk_prob=cfg.norm_topk_prob,
+            ctx=ctx,
+            dtype=dtype,
+            decode_impl=moe_decode_impl,
+        )
+
+    def forward_prefill(
+        self,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_cache: StaticKVCache,
+        start_pos: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz, seq_len, _ = hidden_states.shape
+
+        # 1. Input RMSNorm (fused with previous residual)
+        normed, residual = fused_add_rms_norm(
+            hidden_states, residual, self.input_layernorm_weight, self.eps
+        )
+
+        # 2. Fused QKV projection -> [B, S, q_local + 2*kv_local]
+        qkv = F.linear(normed, self.wqkv)
+        q, k, v = torch.split(qkv, [self.q_local_dim, self.kv_local_dim, self.kv_local_dim], dim=-1)
+
+        # Reshape to [B, S, N, D] for per-head QK-RMSNorm, then transpose to BNSD [B, N, S, D]
+        q = rms_norm(q.view(bsz, seq_len, self.local_q_heads, self.head_dim), self.q_norm_weight, self.eps)
+        k = rms_norm(k.view(bsz, seq_len, self.local_kv_heads, self.head_dim), self.k_norm_weight, self.eps)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.view(bsz, seq_len, self.local_kv_heads, self.head_dim).transpose(1, 2)
+
+        # 3. RoPE + Static KV Cache Write
+        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        k_full, v_full = kv_cache.update_prefill(self.layer_idx, k, v, start_pos=start_pos)
+
+        # 4. Prefill Attention + O Proj + TP AllReduce
+        attn_out = prefill_attention(
+            q, k_full, v_full,
+            num_q_heads=self.local_q_heads,
+            num_kv_heads=self.local_kv_heads,
+            head_dim=self.head_dim,
+            backend=self.attn_backend,
+        )
+        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.q_local_dim)
+        attn_out = F.linear(attn_out, self.wo)
+        attn_out = all_reduce_sum(attn_out, self.ctx)
+
+        # 5. Post-Attention RMSNorm + MoE
+        normed_moe, residual = fused_add_rms_norm(
+            attn_out, residual, self.post_attention_layernorm_weight, self.eps
+        )
+        moe_out = self.moe(normed_moe, is_decode=False)
+        return moe_out, residual
+
+    def forward_decode(
+        self,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_cache: StaticKVCache,
+        pos_index: torch.Tensor,
+        seq_len_kv_tensor: torch.Tensor,
+        kv_mask_static: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """ACLGraph-safe single-token decode layer forward (hidden_states: [B, 1, H])."""
+        bsz = hidden_states.shape[0]
+
+        # 1. Fused Add + Input RMSNorm
+        normed, residual = fused_add_rms_norm(
+            hidden_states, residual, self.input_layernorm_weight, self.eps
+        )
+
+        # 2. Fused QKV -> per-head QK-RMSNorm -> BNSD [B, N, 1, D]
+        qkv = F.linear(normed, self.wqkv)
+        q, k, v = torch.split(qkv, [self.q_local_dim, self.kv_local_dim, self.kv_local_dim], dim=-1)
+
+        q = rms_norm(q.view(bsz, 1, self.local_q_heads, self.head_dim), self.q_norm_weight, self.eps).transpose(1, 2)
+        k = rms_norm(k.view(bsz, 1, self.local_kv_heads, self.head_dim), self.k_norm_weight, self.eps).transpose(1, 2)
+        v = v.view(bsz, 1, self.local_kv_heads, self.head_dim).transpose(1, 2)
+
+        # 3. RoPE + ACLGraph-safe Static KV Update
+        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        k_cache, v_cache = kv_cache.update_decode_static(self.layer_idx, k, v, pos_index, bsz=bsz)
+
+        # 4. Decode Attention + O Proj + TP AllReduce
+        attn_out = decode_attention(
+            q,
+            k_cache,
+            v_cache,
+            seq_len_kv_tensor=seq_len_kv_tensor,
+            kv_mask_static=kv_mask_static,
+            num_q_heads=self.local_q_heads,
+            num_kv_heads=self.local_kv_heads,
+            head_dim=self.head_dim,
+            backend=self.attn_backend,
+        )
+        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, 1, self.q_local_dim)
+        attn_out = F.linear(attn_out, self.wo)
+        attn_out = all_reduce_sum(attn_out, self.ctx)
+
+        # 5. Fused Add + Post-Attn RMSNorm + Zero-Skip Compact MoE
+        normed_moe, residual = fused_add_rms_norm(
+            attn_out, residual, self.post_attention_layernorm_weight, self.eps
+        )
+        moe_out = self.moe(normed_moe, is_decode=True)
+        return moe_out, residual
+
+
+class Qwen3MoEModel(nn.Module):
+    def __init__(
+        self,
+        cfg: Qwen3MoEConfig,
+        ctx: DistContext,
+        max_seq_len: int = 8192,
+        dtype: torch.dtype = torch.bfloat16,
+        attn_backend: str = "auto",
+        moe_decode_impl: str = "compact_bmm",
+    ) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.ctx = ctx
+        self.dtype = dtype
+        self.max_seq_len = max_seq_len
+        self.vocab_local = cfg.vocab_size // ctx.world_size
+
+        dev = ctx.device
+        self.embed_tokens = nn.Parameter(
+            torch.empty((cfg.vocab_size, cfg.hidden_size), dtype=dtype, device=dev),
+            requires_grad=False,
+        )
+        self.layers = nn.ModuleList(
+            [
+                Qwen3MoELayer(
+                    layer_idx=i,
+                    cfg=cfg,
+                    ctx=ctx,
+                    dtype=dtype,
+                    attn_backend=attn_backend,
+                    moe_decode_impl=moe_decode_impl,
+                )
+                for i in range(cfg.num_hidden_layers)
+            ]
+        )
+        self.norm_weight = nn.Parameter(
+            torch.empty(cfg.hidden_size, dtype=dtype, device=dev), requires_grad=False
+        )
+        self.lm_head_weight = nn.Parameter(
+            torch.empty((self.vocab_local, cfg.hidden_size), dtype=dtype, device=dev),
+            requires_grad=False,
+        )
+
+        self.rotary = RotaryEmbedding(
+            head_dim=cfg.head_dim,
+            max_seq_len=max_seq_len,
+            rope_theta=cfg.rope_theta,
+            dtype=dtype,
+            device=dev,
+        )
+
+    def _lm_head_greedy(self, last_hidden: torch.Tensor) -> torch.Tensor:
+        """Vocab-sharded greedy argmax: exchanges only [B, 1] val+idx instead of 151K logits."""
+        local_logits = F.linear(last_hidden, self.lm_head_weight)  # [B, vocab_local]
+        local_vals, local_idx = local_logits.max(dim=-1, keepdim=True)
+        global_idx = local_idx + (self.ctx.rank * self.vocab_local)
+
+        if self.ctx.world_size == 1:
+            return global_idx.squeeze(-1)
+
+        all_vals = all_gather_concat(local_vals, self.ctx, dim=-1)  # [B, TP]
+        all_idx = all_gather_concat(global_idx, self.ctx, dim=-1)   # [B, TP]
+        best_rank = all_vals.argmax(dim=-1, keepdim=True)           # [B, 1]
+        return all_idx.gather(-1, best_rank).squeeze(-1)            # [B]
+
+    def _lm_head_full_logits(self, last_hidden: torch.Tensor) -> torch.Tensor:
+        local_logits = F.linear(last_hidden, self.lm_head_weight)
+        return all_gather_concat(local_logits, self.ctx, dim=-1)
+
+    @torch.inference_mode()
+    def forward_prefill(
+        self,
+        input_ids: torch.Tensor,
+        kv_cache: StaticKVCache,
+        start_pos: int = 0,
+        return_logits: bool = False,
+    ) -> torch.Tensor:
+        """Prefill forward: input_ids [B, S] -> next_token [B] (or full logits [B, V])."""
+        seq_len = input_ids.shape[1]
+        hidden = F.embedding(input_ids, self.embed_tokens)
+        residual: Optional[torch.Tensor] = None
+        cos, sin = self.rotary.get_cos_sin_prefill(start_pos, seq_len)
+
+        for layer in self.layers:
+            hidden, residual = layer.forward_prefill(
+                hidden, residual, cos, sin, kv_cache, start_pos=start_pos
+            )
+
+        hidden, _ = fused_add_rms_norm(hidden, residual, self.norm_weight, self.cfg.rms_norm_eps)
+        last_hidden = hidden[:, -1, :]  # [B, H]
+        if return_logits:
+            return self._lm_head_full_logits(last_hidden)
+        return self._lm_head_greedy(last_hidden)
+
+    @torch.inference_mode()
+    def forward_decode(
+        self,
+        token_ids: torch.Tensor,
+        kv_cache: StaticKVCache,
+        pos_index: torch.Tensor,
+        seq_len_kv_tensor: torch.Tensor,
+        kv_mask_static: torch.Tensor,
+        return_logits: bool = False,
+    ) -> torch.Tensor:
+        """ACLGraph-safe single-token decode forward: token_ids [B, 1] -> next_token [B]."""
+        hidden = F.embedding(token_ids, self.embed_tokens)
+        residual: Optional[torch.Tensor] = None
+        cos, sin = self.rotary.get_cos_sin_decode(pos_index)
+
+        for layer in self.layers:
+            hidden, residual = layer.forward_decode(
+                hidden,
+                residual,
+                cos,
+                sin,
+                kv_cache,
+                pos_index=pos_index,
+                seq_len_kv_tensor=seq_len_kv_tensor,
+                kv_mask_static=kv_mask_static,
+            )
+
+        hidden, _ = fused_add_rms_norm(hidden, residual, self.norm_weight, self.cfg.rms_norm_eps)
+        last_hidden = hidden[:, 0, :]  # [B, H]
+        if return_logits:
+            return self._lm_head_full_logits(last_hidden)
+        return self._lm_head_greedy(last_hidden)

@@ -1,0 +1,193 @@
+"""Qwen3-MoE Attention primitives: QK-RMSNorm, RoPE, Prefill & ACLGraph-safe Decode Attention."""
+
+from __future__ import annotations
+
+import math
+from typing import Optional
+
+import torch
+import torch.nn.functional as F
+
+try:
+    import torch_npu
+    HAS_TORCH_NPU = True
+except Exception:
+    torch_npu = None
+    HAS_TORCH_NPU = False
+
+
+def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    if HAS_TORCH_NPU and x.device.type == "npu":
+        out, _ = torch_npu.npu_rms_norm(x, weight, epsilon=eps)
+        return out
+    orig_dtype = x.dtype
+    xf = x.float()
+    var = xf.pow(2).mean(dim=-1, keepdim=True)
+    y = xf * torch.rsqrt(var + eps)
+    return (y * weight.float()).to(orig_dtype)
+
+
+def fused_add_rms_norm(
+    x: torch.Tensor,
+    residual: Optional[torch.Tensor],
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Returns (normed_x, updated_residual)."""
+    if residual is None:
+        return rms_norm(x, weight, eps), x
+    if HAS_TORCH_NPU and x.device.type == "npu":
+        y, _, new_res = torch_npu.npu_add_rms_norm(x, residual, weight, epsilon=eps)
+        return y, new_res
+    new_res = x + residual
+    return rms_norm(new_res, weight, eps), new_res
+
+
+class RotaryEmbedding:
+    """Precomputed RoPE cos/sin cache on device (ACLGraph-safe via index_select)."""
+
+    def __init__(
+        self,
+        head_dim: int,
+        max_seq_len: int,
+        rope_theta: float,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        inv_freq = 1.0 / (
+            rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim)
+        )
+        t = torch.arange(max_seq_len, dtype=torch.float32, device=device)
+        freqs = torch.outer(t, inv_freq)  # [max_seq_len, head_dim // 2]
+        emb = torch.cat((freqs, freqs), dim=-1)  # [max_seq_len, head_dim]
+        self.cos_cache = emb.cos().to(dtype)
+        self.sin_cache = emb.sin().to(dtype)
+
+    def get_cos_sin_prefill(self, start_pos: int, seq_len: int) -> tuple[torch.Tensor, torch.Tensor]:
+        # [1, 1, S, D] for BNSD layout
+        cos = self.cos_cache[start_pos : start_pos + seq_len].unsqueeze(0).unsqueeze(0)
+        sin = self.sin_cache[start_pos : start_pos + seq_len].unsqueeze(0).unsqueeze(0)
+        return cos, sin
+
+    def get_cos_sin_decode(self, pos_index: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        # pos_index: [1] int64 device tensor -> [1, 1, 1, D]
+        cos = self.cos_cache.index_select(0, pos_index).unsqueeze(0).unsqueeze(0)
+        sin = self.sin_cache.index_select(0, pos_index).unsqueeze(0).unsqueeze(0)
+        return cos, sin
+
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    x1 = x[..., :half]
+    x2 = x[..., half:]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def apply_rotary_pos_emb(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply standard NeoX-style RoPE on BNSD tensors [B, N, S, D]."""
+    q_embed = (q * cos) + (_rotate_half(q) * sin)
+    k_embed = (k * cos) + (_rotate_half(k) * sin)
+    return q_embed, k_embed
+
+
+def prefill_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    backend: str = "auto",
+) -> torch.Tensor:
+    """Causal prefill attention on BNSD tensors: q [B, Nq, S, D], k/v [B, Nkv, S_kv, D]."""
+    scale = 1.0 / math.sqrt(head_dim)
+    bsz, _, s_q, _ = q.shape
+    s_kv = k.shape[2]
+
+    if backend in ("auto", "pfa") and HAS_TORCH_NPU and q.device.type == "npu":
+        if hasattr(torch_npu, "npu_prompt_flash_attention") and s_q == s_kv:
+            # Causal lower-triangular mask: True means masked out in CANN PFA
+            atten_mask = torch.triu(
+                torch.ones((s_q, s_kv), dtype=torch.bool, device=q.device), diagonal=1
+            )
+            return torch_npu.npu_prompt_flash_attention(
+                q,
+                k,
+                v,
+                atten_mask=atten_mask,
+                num_heads=num_q_heads,
+                num_key_value_heads=num_kv_heads,
+                input_layout="BNSD",
+                scale_value=scale,
+                sparse_mode=0,
+            )
+
+    # Exact PyTorch SDPA fallback (supports GQA natively via repeat_interleave)
+    if num_q_heads != num_kv_heads:
+        repeat = num_q_heads // num_kv_heads
+        k_exp = k.repeat_interleave(repeat, dim=1)
+        v_exp = v.repeat_interleave(repeat, dim=1)
+    else:
+        k_exp, v_exp = k, v
+
+    return F.scaled_dot_product_attention(
+        q, k_exp, v_exp, is_causal=(s_q == s_kv), scale=scale
+    )
+
+
+def decode_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    seq_len_kv_tensor: torch.Tensor,
+    kv_mask_static: torch.Tensor,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    backend: str = "auto",
+) -> torch.Tensor:
+    """ACLGraph-safe single-token decode attention over static KV cache.
+
+    Args:
+        q: [B, Nq, 1, D]
+        k_cache, v_cache: [B, Nkv, max_seq_len, D]
+        seq_len_kv_tensor: int64 tensor [B] on host or device holding valid KV length (pos + 1).
+        kv_mask_static: [1, 1, 1, max_seq_len] additive float/bf16 mask (0 for valid, -1e4 for pad),
+                        updated in-place before ACLGraph replay (used by masked_sdpa fallback).
+    """
+    scale = 1.0 / math.sqrt(head_dim)
+
+    if backend in ("auto", "fia") and HAS_TORCH_NPU and q.device.type == "npu":
+        if hasattr(torch_npu, "npu_fused_infer_attention_score"):
+            # CANN FIA accepts actual_seq_lengths_kv as a 1D int64 tensor / list.
+            # When passed as a static tensor or inside ACLGraph, it reads only [0:seq_len_kv]!
+            out, _ = torch_npu.npu_fused_infer_attention_score(
+                q,
+                k_cache,
+                v_cache,
+                num_heads=num_q_heads,
+                num_key_value_heads=num_kv_heads,
+                input_layout="BNSD",
+                scale=scale,
+                actual_seq_lengths_kv=seq_len_kv_tensor,
+            )
+            return out
+
+    # Universal ACLGraph-safe exact GQA fallback (uses static kv_mask_static, zero dynamic shapes!)
+    # Note: for B=1..4 with local_kv_heads=1, repeat_interleave is tiny.
+    if num_q_heads != num_kv_heads:
+        repeat = num_q_heads // num_kv_heads
+        k_exp = k_cache.repeat_interleave(repeat, dim=1)
+        v_exp = v_cache.repeat_interleave(repeat, dim=1)
+    else:
+        k_exp, v_exp = k_cache, v_cache
+
+    scores = torch.matmul(q.float(), k_exp.float().transpose(-1, -2)) * scale
+    scores = scores + kv_mask_static.float()
+    probs = torch.softmax(scores, dim=-1).to(q.dtype)
+    return torch.matmul(probs, v_exp)
