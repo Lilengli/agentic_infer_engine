@@ -1,6 +1,8 @@
 # µSmith-Ascend: Scenario-1 Specialized Serving Engine for Qwen3-30B-A3B (4× Ascend 910B2C)
 
-A clean-slate, µSmith-inspired specialized LLM inference engine built specifically for **Scenario 1 (Personal / Local / Low-Concurrency `B = 1..4`)** on **4× Ascend 910B2C**, designed to eliminate the "generality tax" of general-purpose engines (`vllm-ascend`) and serve as the target platform for Agent-generated Ascend C kernel specialization.
+A clean-slate, µSmith-inspired specialized LLM inference engine built specifically for **Scenario 1 (Personal / Local / Low-Concurrency `B = 1..4`)** on **Ascend 910B2C**, designed to eliminate the "generality tax" of general-purpose engines (`vllm-ascend`) and serve as the target platform for Agent-generated Ascend C kernel specialization.
+
+> 📊 **Verified Hardware Results**: See [BENCHMARK_SCENARIO1.md](BENCHMARK_SCENARIO1.md) for the complete Scenario-1 archive (**1-Card W8A8 `7.54 ms / 132.6 tok/s` = `1.78×` faster TPOT & `1.93×` higher throughput than same-card `vllm-ascend`**; **2-Card HCCS BF16 `8.28 ms` = `1.42×` faster than same-2-card `vllm-ascend`**; **7 verified custom Ascend C kernels**).
 
 ## Architecture: Eliminating the Generality Tax
 
