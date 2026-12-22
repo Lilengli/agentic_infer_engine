@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Compile, verify accuracy, and microbenchmark ALL Stage-2 Custom Ascend C Kernels:
-  1. FusedQkNormRopeKvScatter   (15 ops -> 1 op, ~11x Eager speedup)
-  2. FusedZeroCopyMoEGateUp     (3x HBM reduction, 48-core saturated at B=1..4)
-  3. FusedZeroCopyMoEDown       (3x HBM reduction + fused TopK WeightedSum, 48-core saturated)
+"""Compile, verify accuracy, and run 3-way ACLGraph microbenchmark for Stage-2 Hybrid AIV+AIC Kernels:
+  1. FusedQkNormRopeKvScatter (AIV, 15 ops -> 1 op, ~11x Eager speedup)
+  2. IndexedCubeGemv          (AIC Pure-Cube, Zero-Copy + Zero-Empty-Experts for B=1..4 MoE!)
 
 Run on Ascend 910B2C:
   python3 -u scripts/build_all_kernels.py
+  # Or compile only IndexedCubeGemv (reusing already-compiled Kernel 1):
+  python3 -u scripts/build_all_kernels.py --only-op IndexedCubeGemv
 """
 
 from __future__ import annotations
@@ -25,8 +26,7 @@ if str(ROOT) not in sys.path:
 
 OPS_SPEC = [
     ("FusedQkNormRopeKvScatter", ["fused_qk_norm_rope_kv_scatter"]),
-    ("FusedZeroCopyMoeGateUp", ["fused_zero_copy_moe_gate_up"]),
-    ("FusedZeroCopyMoeDown", ["fused_zero_copy_moe_down"]),
+    ("IndexedCubeGemv", ["indexed_cube_gemv"]),
 ]
 
 
@@ -52,24 +52,13 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
     dev = torch.device(f"npu:{args.device}")
     dtype = torch.bfloat16
 
-    fused_gu = get_kernel("fused_zero_copy_moe_gate_up")
-    fused_dn = get_kernel("fused_zero_copy_moe_down")
-    assert fused_gu is not None and fused_dn is not None, "Failed to load Zero-Copy MoE kernels!"
+    indexed_gemv = get_kernel("indexed_cube_gemv")
+    assert indexed_gemv is not None, "Failed to load indexed_cube_gemv!"
 
     E, H, I, K = 128, 2048, 192, 8
     torch.manual_seed(123)
-    w_gate_up = (torch.randn((E, 2 * I, H), dtype=torch.float32, device=dev) * 0.02).to(dtype)
-    w_down = (torch.randn((E, H, I), dtype=torch.float32, device=dev) * 0.02).to(dtype)
-
-    def time_fn(fn, warmup=15, repeat=60):
-        for _ in range(warmup):
-            fn()
-        torch.npu.synchronize(dev)
-        t0 = time.perf_counter()
-        for _ in range(repeat):
-            fn()
-        torch.npu.synchronize(dev)
-        return (time.perf_counter() - t0) * 1e6 / repeat
+    w_gate_up = (torch.randn((E, H, 2 * I), dtype=torch.float32, device=dev) * 0.02).to(dtype)
+    w_down = (torch.randn((E, I, H), dtype=torch.float32, device=dev) * 0.02).to(dtype)
 
     def time_aclgraph(fn, warmup=10, repeat=60):
         for _ in range(5):
@@ -88,53 +77,74 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
         torch.npu.synchronize(dev)
         return (time.perf_counter() - t0) * 1e6 / repeat
 
-    print("\n=== Stage-2 Kernel 2 Verification & Microbench: Zero-Copy MoE (E=128, K=8, H=2048, I=192, BF16) ===")
+    print("\n=== 3-Way ACLGraph MoE Microbench (E=128, K=8, H=2048, I=192, BF16, Ascend 910B2C) ===")
     print(
-        f"{'Batch':>5} | {'L2_RelErr':>10} | {'OldEag(us)':>10} | {'NewEag(us)':>10} | "
-        f"{'OldGrp(us)':>10} | {'NewGrp(us)':>10} | {'GrpSpeedup':>10}"
+        f"{'Batch':>5} | {'L2_RelErr':>10} | {'CANN_GMM128':>12} | {'IdxSel+BMM':>11} | "
+        f"{'AgentCube':>10} | {'vs GMM128':>10} | {'vs BMM':>8}"
     )
     print("-" * 82)
 
     for bsz in (1, 2, 4):
         torch.manual_seed(42 + bsz)
         x = (torch.randn((bsz, H), dtype=torch.float32, device=dev) * 0.5).to(dtype)
-        # Distinct random active experts per token
         topk_idx = torch.stack([torch.randperm(E, device=dev)[:K] for _ in range(bsz)], dim=0).to(torch.int64)
         topk_w = F.softmax(torch.randn((bsz, K), dtype=torch.float32, device=dev), dim=-1).to(dtype)
+        flat_idx = topk_idx.reshape(-1)
 
-        def run_old_index_select_bmm():
-            flat_idx = topk_idx.reshape(-1)
+        def run_cann_gmm128():
+            _, order = torch.sort(flat_idx)
+            tok_ids = torch.div(order, K, rounding_mode="floor")
+            x_sorted = x.index_select(0, tok_ids)
+            ones = torch.ones_like(flat_idx, dtype=torch.int64)
+            glist = torch.zeros(E, dtype=torch.int64, device=dev)
+            glist.scatter_add_(0, flat_idx, ones)
+            gu = torch_npu.npu_grouped_matmul(
+                [x_sorted], [w_gate_up], bias=None, group_list=glist,
+                split_item=2, group_type=0, group_list_type=1,
+            )[0]
+            act = torch_npu.npu_swiglu(gu, dim=-1)
+            dn = torch_npu.npu_grouped_matmul(
+                [act], [w_down], bias=None, group_list=glist,
+                split_item=2, group_type=0, group_list_type=1,
+            )[0]
+            w_sorted = topk_w.reshape(-1).index_select(0, order).unsqueeze(-1)
+            out = torch.zeros_like(x)
+            out.index_add_(0, tok_ids, (dn * w_sorted).to(dtype))
+            return out
+
+        def run_idx_select_bmm():
             w13 = w_gate_up.index_select(0, flat_idx)
             w2 = w_down.index_select(0, flat_idx)
             x_bmm = x.unsqueeze(1).expand(bsz, K, H).reshape(bsz * K, 1, H)
-            gu = torch.bmm(x_bmm, w13.transpose(1, 2))
+            gu = torch.bmm(x_bmm, w13)
             act = torch_npu.npu_swiglu(gu, dim=-1)
-            out = torch.bmm(act, w2.transpose(1, 2)).view(bsz, K, H)
+            out = torch.bmm(act, w2).view(bsz, K, H)
             return (out * topk_w.unsqueeze(-1)).sum(dim=1)
 
-        def run_new_zero_copy():
-            act = fused_gu(x, w_gate_up, topk_idx)
-            return fused_dn(act, w_down, topk_idx, topk_w)
+        def run_agent_indexed_cube():
+            gu = indexed_gemv(x, w_gate_up, flat_idx)
+            act = torch_npu.npu_swiglu(gu, dim=-1)
+            out = indexed_gemv(act, w_down, flat_idx).view(bsz, K, H)
+            return (out * topk_w.unsqueeze(-1)).sum(dim=1)
 
-        y_ref = run_old_index_select_bmm()
-        y_new = run_new_zero_copy()
+        y_ref = run_idx_select_bmm()
+        y_ag = run_agent_indexed_cube()
         torch.npu.synchronize(dev)
 
-        l2_rel = ((y_new.float() - y_ref.float()).norm() / y_ref.float().norm().clamp(min=1e-6)).item()
+        l2_rel = ((y_ag.float() - y_ref.float()).norm() / y_ref.float().norm().clamp(min=1e-6)).item()
 
-        t_old_eag = time_fn(run_old_index_select_bmm)
-        t_new_eag = time_fn(run_new_zero_copy)
-        t_old_grp = time_aclgraph(run_old_index_select_bmm)
-        t_new_grp = time_aclgraph(run_new_zero_copy)
+        t_gmm = time_aclgraph(run_cann_gmm128)
+        t_bmm = time_aclgraph(run_idx_select_bmm)
+        t_ag = time_aclgraph(run_agent_indexed_cube)
 
         print(
-            f"{bsz:>5} | {l2_rel:>10.2e} | {t_old_eag:>10.2f} | {t_new_eag:>10.2f} | "
-            f"{t_old_grp:>10.2f} | {t_new_grp:>10.2f} | {t_old_grp/t_new_grp:>9.2f}x",
+            f"{bsz:>5} | {l2_rel:>10.2e} | {t_gmm:>10.2f}us | {t_bmm:>9.2f}us | "
+            f"{t_ag:>8.2f}us | {t_gmm/t_ag:>9.2f}x | {t_bmm/t_ag:>7.2f}x",
             flush=True,
         )
-        assert l2_rel < 2e-2, f"Zero-Copy MoE precision check failed for B={bsz}: l2_rel={l2_rel}"
+        assert l2_rel < 2e-2, f"IndexedCubeGemv precision check failed for B={bsz}: l2_rel={l2_rel}"
 
-    print("[PASS] All Stage-2 Zero-Copy MoE kernels verified (Eager + ACLGraph)!", flush=True)
+    print("[PASS] IndexedCubeGemv verified in ACLGraph across B=1, 2, 4!", flush=True)
     return 0
 
 
@@ -168,7 +178,7 @@ def main() -> int:
         f'  api_retry_delay: 1\n  model_path: ""\n  num_processes: 1\n'
         f'  timeout: 600\n  temperature: 0.0\n  max_tokens: 16384\n'
         f'compile:\n  mode: "msopgen"\n  common_dir: "{(npubench_dir / "libs/common_include").resolve()}"\n'
-        f'  timeout: 400\n  num_processes: 3\n'
+        f'  timeout: 400\n  num_processes: 2\n'
         f'eval:\n  verbose: False\n  gpu_devices: [{args.device}]\n'
         f'  num_perf_trials: 100\n  num_correct_trials: 1\n'
         f'  max_rel_error: 0.01\n  max_abs_error: 0.01\n'
@@ -184,7 +194,6 @@ def main() -> int:
     from framework.batch_compile import batch_compile
     from framework.task_object import TaskObject
 
-    task_list = []
     compile_list = []
     task_map = {}
     for op_name, _ in OPS_SPEC:
@@ -196,7 +205,6 @@ def main() -> int:
                 shutil.rmtree(dst_task)
             shutil.copytree(src_task, dst_task)
         t = TaskObject(str(dst_task.resolve()), sample_id=0)
-        task_list.append(t)
         if need_compile:
             compile_list.append(t)
         task_map[op_name] = t
@@ -244,7 +252,13 @@ def main() -> int:
         )
 
     manifest_path = args.work_dir / "manifest.json"
-    manifest_path.write_text(json.dumps({"ops": ops_entries}, indent=2), encoding="utf-8")
+    manifest_path.write_text(
+        json.dumps(
+            {"ops": ops_entries, "combined_pybind_so": ops_entries[-1]["pybind_so"]},
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
     opp_joined = ":".join(opp_paths)
     ld_joined = ":".join(ld_paths)

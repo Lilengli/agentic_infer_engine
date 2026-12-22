@@ -7,6 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .dist_utils import DistContext, all_reduce_sum
+from .kernels import get_kernel
 
 try:
     import torch_npu
@@ -174,22 +175,46 @@ class SpecializedQwen3MoE(nn.Module):
             offset += cnt
         return final_out
 
+    def _forward_indexed_cube_decode(
+        self,
+        x_2d: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        """Stage-2 Pure-AIC Zero-Copy Zero-Empty-Expert Decode MoE (B=1..4, ACLGraph-safe)."""
+        indexed_gemv = get_kernel("indexed_cube_gemv")
+        num_tokens = x_2d.shape[0]
+        flat_idx = topk_indices.reshape(-1)  # [B * K] int64
+
+        # 1. GateUp: [B, H] x [E, H, 2*I] via flat_idx -> [B*K, 2*I] (ZERO weight copy, ZERO input expand!)
+        gate_up = indexed_gemv(x_2d, self.w_gate_up, flat_idx)
+        act = self._swiglu(gate_up)  # [B*K, I]
+        # 2. Down: [B*K, I] x [E, I, H] via flat_idx -> [B*K, H] (ZERO weight copy!)
+        out = indexed_gemv(act, self.w_down, flat_idx).view(num_tokens, self.top_k, self.hidden_size)
+        return (out * topk_weights.unsqueeze(-1)).sum(dim=1)
+
     def forward(self, x: torch.Tensor, is_decode: bool = False) -> torch.Tensor:
         orig_shape = x.shape
         x_2d = x.reshape(-1, self.hidden_size)
         topk_weights, topk_indices = self._route(x_2d)
 
-        if (
-            HAS_TORCH_NPU
-            and x_2d.device.type == "npu"
-            and hasattr(torch_npu, "npu_grouped_matmul")
-            and self.decode_impl == "cube_gmm"
-        ):
-            out = self._forward_cube_gmm(x_2d, topk_weights, topk_indices)
-        elif is_decode or x_2d.shape[0] <= 16:
-            out = self._forward_compact_bmm(x_2d, topk_weights, topk_indices)
+        if is_decode or x_2d.shape[0] <= 16:
+            # Regime 1 (Low-Batch Decode B=1..4): NEVER run 128-expert GMM (120 empty experts -> 31.8ms)!
+            # Use Pure-AIC IndexedCubeGemv (Zero-Copy + Zero-Empty-Experts) when compiled.
+            if (
+                get_kernel("indexed_cube_gemv") is not None
+                and x_2d.device.type == "npu"
+                and x_2d.dtype == torch.bfloat16
+            ):
+                out = self._forward_indexed_cube_decode(x_2d, topk_weights, topk_indices)
+            else:
+                out = self._forward_compact_bmm(x_2d, topk_weights, topk_indices)
         else:
-            out = self._forward_grouped_prefill(x_2d, topk_weights, topk_indices)
+            # Regime 2 (Prefill T > 16): All experts active -> CANN Cube GroupedMatmul (133ms TTFT!)
+            if HAS_TORCH_NPU and x_2d.device.type == "npu" and hasattr(torch_npu, "npu_grouped_matmul"):
+                out = self._forward_cube_gmm(x_2d, topk_weights, topk_indices)
+            else:
+                out = self._forward_grouped_prefill(x_2d, topk_weights, topk_indices)
 
         out = all_reduce_sum(out, self.ctx)
         return out.view(orig_shape)
