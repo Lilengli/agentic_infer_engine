@@ -27,6 +27,7 @@ from musmith_npu.attention import (
 )
 from musmith_npu.dist_utils import all_reduce_sum, barrier, destroy_distributed, init_distributed, synchronize
 from musmith_npu.engine import EngineConfig, SpecializedEngine
+from musmith_npu.kernels import get_kernel
 
 
 def parse_args() -> argparse.Namespace:
@@ -102,21 +103,40 @@ def main() -> int:
         ctx, lambda: fused_add_rms_norm(hidden, residual, layer.input_layernorm_weight, layer.eps), args.iters
     )
     timings["2. QKV Linear"] = _timed(ctx, lambda: F.linear(normed, layer.wqkv), args.iters)
-    timings["3. QK-Norm + RoPE + KV Copy"] = _timed(
-        ctx,
-        lambda: (
-            engine.kv_cache.update_decode_static(
-                0,
-                *apply_rotary_pos_emb(
-                    rms_norm(q.view(bsz, 1, layer.local_q_heads, layer.head_dim), layer.q_norm_weight, layer.eps).transpose(1, 2),
-                    rms_norm(k.view(bsz, 1, layer.local_kv_heads, layer.head_dim), layer.k_norm_weight, layer.eps).transpose(1, 2),
-                    cos, sin,
-                )[1:2],
-                v_h, pos_index, bsz=bsz
-            )
-        ),
-        args.iters,
-    )
+    fused_qk_rope_kv = get_kernel("fused_qk_norm_rope_kv_scatter")
+    if fused_qk_rope_kv is not None and qkv.device.type == "npu":
+        k_layer_slice = engine.kv_cache.k_cache[0, :bsz]
+        v_layer_slice = engine.kv_cache.v_cache[0, :bsz]
+        timings["3. QK-Norm + RoPE + KV [FUSED]"] = _timed(
+            ctx,
+            lambda: fused_qk_rope_kv(
+                qkv.view(bsz, -1),
+                layer.q_norm_weight,
+                layer.k_norm_weight,
+                engine.model.rotary.cos_cache,
+                engine.model.rotary.sin_cache,
+                pos_index,
+                k_layer_slice,
+                v_layer_slice,
+            ),
+            args.iters,
+        )
+    else:
+        timings["3. QK-Norm + RoPE + KV Copy"] = _timed(
+            ctx,
+            lambda: (
+                engine.kv_cache.update_decode_static(
+                    0,
+                    *apply_rotary_pos_emb(
+                        rms_norm(q.view(bsz, 1, layer.local_q_heads, layer.head_dim), layer.q_norm_weight, layer.eps).transpose(1, 2),
+                        rms_norm(k.view(bsz, 1, layer.local_kv_heads, layer.head_dim), layer.k_norm_weight, layer.eps).transpose(1, 2),
+                        cos, sin,
+                    )[1:2],
+                    v_h, pos_index, bsz=bsz
+                )
+            ),
+            args.iters,
+        )
     timings["4. Decode Attention"] = _timed(
         ctx,
         lambda: decode_attention(

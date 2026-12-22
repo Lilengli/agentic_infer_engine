@@ -11,6 +11,7 @@ import torch
 
 from .config import Qwen3MoEConfig
 from .dist_utils import DistContext, barrier, synchronize
+from .kernels import load_custom_kernels
 from .kv_cache import StaticKVCache
 from .model import Qwen3MoEModel
 from .weights import load_qwen3_moe_weights
@@ -68,6 +69,7 @@ class SpecializedEngine:
         self.ctx = ctx
         self.cfg = model_cfg or Qwen3MoEConfig.from_pretrained(engine_cfg.model_dir)
         self.verbose = verbose
+        load_custom_kernels(verbose=(verbose and ctx.is_main))
 
         if verbose and ctx.is_main:
             print(

@@ -11,6 +11,11 @@ export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3}"
 export MASTER_ADDR="${MASTER_ADDR:-127.0.0.1}"
 export MASTER_PORT="${MASTER_PORT:-29517}"
 
+if [[ -f "/tmp/musmith_ops_build/env.sh" ]]; then
+  # shellcheck source=/dev/null
+  source /tmp/musmith_ops_build/env.sh
+fi
+
 SCRIPT="${1:?Please specify a python script to run}"
 shift
 

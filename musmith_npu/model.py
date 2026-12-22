@@ -18,6 +18,7 @@ from .attention import (
 )
 from .config import Qwen3MoEConfig
 from .dist_utils import DistContext, all_gather_concat, all_reduce_sum
+from .kernels import get_kernel, load_custom_kernels
 from .kv_cache import StaticKVCache
 from .moe import SpecializedQwen3MoE
 
@@ -148,6 +149,8 @@ class Qwen3MoELayer(nn.Module):
         residual: Optional[torch.Tensor],
         cos: torch.Tensor,
         sin: torch.Tensor,
+        cos_table: torch.Tensor,
+        sin_table: torch.Tensor,
         kv_cache: StaticKVCache,
         pos_index: torch.Tensor,
         kv_bool_mask_static: torch.Tensor,
@@ -161,17 +164,31 @@ class Qwen3MoELayer(nn.Module):
             hidden_states, residual, self.input_layernorm_weight, self.eps
         )
 
-        # 2. Fused QKV -> per-head QK-RMSNorm -> BNSD [B, N, 1, D]
+        # 2. Fused QKV projection -> [B, 1, q_local + 2*kv_local]
         qkv = F.linear(normed, self.wqkv)
-        q, k, v = torch.split(qkv, [self.q_local_dim, self.kv_local_dim, self.kv_local_dim], dim=-1)
 
-        q = rms_norm(q.view(bsz, 1, self.local_q_heads, self.head_dim), self.q_norm_weight, self.eps).transpose(1, 2)
-        k = rms_norm(k.view(bsz, 1, self.local_kv_heads, self.head_dim), self.k_norm_weight, self.eps).transpose(1, 2)
-        v = v.view(bsz, 1, self.local_kv_heads, self.head_dim).transpose(1, 2)
-
-        # 3. RoPE + ACLGraph-safe Static KV Update
-        q, k = apply_rotary_pos_emb(q, k, cos, sin)
-        k_cache, v_cache = kv_cache.update_decode_static(self.layer_idx, k, v, pos_index, bsz=bsz)
+        # 3. QK-Norm + RoPE + Static KV Scatter (Stage-2 Agent Fused Ascend C Kernel when available!)
+        fused_qk_rope_kv = get_kernel("fused_qk_norm_rope_kv_scatter")
+        if fused_qk_rope_kv is not None and qkv.device.type == "npu" and qkv.dtype == torch.bfloat16:
+            k_cache = kv_cache.k_cache[self.layer_idx, :bsz]
+            v_cache = kv_cache.v_cache[self.layer_idx, :bsz]
+            q = fused_qk_rope_kv(
+                qkv.view(bsz, -1),
+                self.q_norm_weight,
+                self.k_norm_weight,
+                cos_table,
+                sin_table,
+                pos_index,
+                k_cache,
+                v_cache,
+            )
+        else:
+            q, k, v = torch.split(qkv, [self.q_local_dim, self.kv_local_dim, self.kv_local_dim], dim=-1)
+            q = rms_norm(q.view(bsz, 1, self.local_q_heads, self.head_dim), self.q_norm_weight, self.eps).transpose(1, 2)
+            k = rms_norm(k.view(bsz, 1, self.local_kv_heads, self.head_dim), self.k_norm_weight, self.eps).transpose(1, 2)
+            v = v.view(bsz, 1, self.local_kv_heads, self.head_dim).transpose(1, 2)
+            q, k = apply_rotary_pos_emb(q, k, cos, sin)
+            k_cache, v_cache = kv_cache.update_decode_static(self.layer_idx, k, v, pos_index, bsz=bsz)
 
         # 4. Decode Attention + O Proj + TP AllReduce
         attn_out = decode_attention(
@@ -304,7 +321,8 @@ class Qwen3MoEModel(nn.Module):
         """ACLGraph-safe single-token decode forward: token_ids [B, 1] -> next_token [B]."""
         hidden = F.embedding(token_ids, self.embed_tokens)
         residual: Optional[torch.Tensor] = None
-        cos, sin = self.rotary.get_cos_sin_decode(pos_index)
+        use_fused = get_kernel("fused_qk_norm_rope_kv_scatter") is not None and hidden.device.type == "npu"
+        cos, sin = (None, None) if use_fused else self.rotary.get_cos_sin_decode(pos_index)
 
         for layer in self.layers:
             hidden, residual = layer.forward_decode(
@@ -312,6 +330,8 @@ class Qwen3MoEModel(nn.Module):
                 residual,
                 cos,
                 sin,
+                self.rotary.cos_cache,
+                self.rotary.sin_cache,
                 kv_cache,
                 pos_index=pos_index,
                 kv_bool_mask_static=kv_bool_mask_static,
