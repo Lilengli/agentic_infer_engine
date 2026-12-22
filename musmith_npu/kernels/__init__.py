@@ -1,4 +1,4 @@
-"""Stage-2 custom Ascend C kernel loader & registry for µSmith-Ascend."""
+"""Stage-2 custom Ascend C kernel loader & registry for µSmith-Ascend (supports multi-OPP SONAME patching)."""
 
 from __future__ import annotations
 
@@ -13,8 +13,24 @@ _CUSTOM_KERNELS: Dict[str, Callable] = {}
 _LOADED = False
 
 
+def _load_unique_opapi(opapi_path: str, slot_idx: int) -> None:
+    """Load libcust_opapi.so with a unique DT_SONAME so glibc RTLD_GLOBAL exposes all custom aclnn* ops."""
+    src_p = Path(opapi_path)
+    if not src_p.is_file():
+        return
+    if slot_idx == 0:
+        ctypes.CDLL(str(src_p), mode=ctypes.RTLD_GLOBAL)
+        return
+    tag = f"libcust_opap{slot_idx}.so".encode("ascii")
+    assert len(tag) == len(b"libcust_opapi.so")
+    patched_p = src_p.parent / tag.decode("ascii")
+    if not patched_p.is_file():
+        patched_p.write_bytes(src_p.read_bytes().replace(b"libcust_opapi.so", tag))
+    ctypes.CDLL(str(patched_p), mode=ctypes.RTLD_GLOBAL)
+
+
 def load_custom_kernels(manifest_path: Optional[str] = None, verbose: bool = False) -> Dict[str, Callable]:
-    """Load compiled Stage-2 Ascend C kernels from manifest.json if present."""
+    """Load all compiled Stage-2 Ascend C kernels listed in manifest.json."""
     global _LOADED
     if _LOADED:
         return _CUSTOM_KERNELS
@@ -33,19 +49,32 @@ def load_custom_kernels(manifest_path: Optional[str] = None, verbose: bool = Fal
 
     try:
         meta = json.loads(mpath.read_text(encoding="utf-8"))
-        opapi_so = meta.get("opapi_so", "")
-        if opapi_so and Path(opapi_so).is_file():
-            ctypes.CDLL(opapi_so, mode=ctypes.RTLD_GLOBAL)
+        # Support both new multi-op manifest ("ops": [...]) and legacy single-op manifest
+        ops_list = meta.get("ops")
+        if ops_list is None:
+            ops_list = [
+                {
+                    "name": "FusedQkNormRopeKvScatter",
+                    "opapi_so": meta.get("opapi_so", ""),
+                    "pybind_so": meta.get("pybind_so", ""),
+                    "exports": ["fused_qk_norm_rope_kv_scatter"],
+                }
+            ]
 
-        pybind_so = meta.get("pybind_so", "")
-        if pybind_so and Path(pybind_so).is_file():
-            spec = importlib.util.spec_from_file_location("musmith_kernel_gen_ops", pybind_so)
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            if hasattr(mod, "fused_qk_norm_rope_kv_scatter"):
-                _CUSTOM_KERNELS["fused_qk_norm_rope_kv_scatter"] = mod.fused_qk_norm_rope_kv_scatter
-            if verbose:
-                print(f"[kernels] Loaded custom Ascend C ops: {sorted(_CUSTOM_KERNELS.keys())}", flush=True)
+        for idx, entry in enumerate(ops_list):
+            _load_unique_opapi(entry.get("opapi_so", ""), idx)
+            pybind_so = entry.get("pybind_so", "")
+            if pybind_so and Path(pybind_so).is_file():
+                mod_name = f"musmith_custom_op_{idx}"
+                spec = importlib.util.spec_from_file_location(mod_name, pybind_so)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                for fn_name in entry.get("exports", []):
+                    if hasattr(mod, fn_name):
+                        _CUSTOM_KERNELS[fn_name] = getattr(mod, fn_name)
+
+        if verbose and _CUSTOM_KERNELS:
+            print(f"[kernels] Loaded custom Ascend C ops: {sorted(_CUSTOM_KERNELS.keys())}", flush=True)
     except Exception as e:
         if verbose:
             print(f"[kernels][WARN] Could not load custom kernels from {mpath}: {e}", flush=True)
