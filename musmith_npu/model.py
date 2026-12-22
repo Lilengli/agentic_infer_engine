@@ -150,7 +150,7 @@ class Qwen3MoELayer(nn.Module):
         sin: torch.Tensor,
         kv_cache: StaticKVCache,
         pos_index: torch.Tensor,
-        seq_len_kv_tensor: torch.Tensor,
+        kv_bool_mask_static: torch.Tensor,
         kv_mask_static: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """ACLGraph-safe single-token decode layer forward (hidden_states: [B, 1, H])."""
@@ -178,7 +178,7 @@ class Qwen3MoELayer(nn.Module):
             q,
             k_cache,
             v_cache,
-            seq_len_kv_tensor=seq_len_kv_tensor,
+            kv_bool_mask_static=kv_bool_mask_static,
             kv_mask_static=kv_mask_static,
             num_q_heads=self.local_q_heads,
             num_kv_heads=self.local_kv_heads,
@@ -297,7 +297,7 @@ class Qwen3MoEModel(nn.Module):
         token_ids: torch.Tensor,
         kv_cache: StaticKVCache,
         pos_index: torch.Tensor,
-        seq_len_kv_tensor: torch.Tensor,
+        kv_bool_mask_static: torch.Tensor,
         kv_mask_static: torch.Tensor,
         return_logits: bool = False,
     ) -> torch.Tensor:
@@ -314,7 +314,7 @@ class Qwen3MoEModel(nn.Module):
                 sin,
                 kv_cache,
                 pos_index=pos_index,
-                seq_len_kv_tensor=seq_len_kv_tensor,
+                kv_bool_mask_static=kv_bool_mask_static,
                 kv_mask_static=kv_mask_static,
             )
 

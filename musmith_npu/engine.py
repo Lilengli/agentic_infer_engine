@@ -47,7 +47,7 @@ class _DecodeGraphSlot:
         self.device = device
         self.token_ids = torch.zeros((bsz, 1), dtype=torch.int64, device=device)
         self.pos_index = torch.zeros((1,), dtype=torch.int64, device=device)
-        self.seq_len_kv = torch.ones((bsz,), dtype=torch.int64, device=device)
+        self.kv_bool_mask = torch.ones((1, 1, 1, max_seq_len), dtype=torch.bool, device=device)
         self.kv_mask = torch.full((1, 1, 1, max_seq_len), -1e4, dtype=torch.float32, device=device)
         self.next_token: Optional[torch.Tensor] = None
         self.graph = None
@@ -122,6 +122,8 @@ class SpecializedEngine:
         return store[bsz]
 
     def _init_kv_mask_for_prefill(self, slot: _DecodeGraphSlot, prompt_len: int) -> None:
+        slot.kv_bool_mask.fill_(True)
+        slot.kv_bool_mask[:, :, :, :prompt_len].fill_(False)
         slot.kv_mask.fill_(-1e4)
         slot.kv_mask[:, :, :, :prompt_len].zero_()
 
@@ -135,7 +137,8 @@ class SpecializedEngine:
         slot = self._get_or_create_slot(bsz, for_graph=True)
         slot.token_ids.fill_(1)
         slot.pos_index.fill_(1)
-        slot.seq_len_kv.fill_(2)
+        slot.kv_bool_mask.fill_(True)
+        slot.kv_bool_mask[:, :, :, :2].fill_(False)
         slot.kv_mask.fill_(-1e4)
         slot.kv_mask[:, :, :, :2].zero_()
 
@@ -146,7 +149,7 @@ class SpecializedEngine:
                 slot.token_ids,
                 self.kv_cache,
                 pos_index=slot.pos_index,
-                seq_len_kv_tensor=slot.seq_len_kv,
+                kv_bool_mask_static=slot.kv_bool_mask,
                 kv_mask_static=slot.kv_mask,
             )
         synchronize(self.ctx)
@@ -159,7 +162,7 @@ class SpecializedEngine:
                     slot.token_ids,
                     self.kv_cache,
                     pos_index=slot.pos_index,
-                    seq_len_kv_tensor=slot.seq_len_kv,
+                    kv_bool_mask_static=slot.kv_bool_mask,
                     kv_mask_static=slot.kv_mask,
                 )
             synchronize(self.ctx)
@@ -244,8 +247,8 @@ class SpecializedEngine:
         for step in range(1, max_new_tokens):
             slot.token_ids[:, 0].copy_(next_tok)
             slot.pos_index.fill_(cur_pos)
-            slot.seq_len_kv.fill_(cur_pos + 1)
-            # Unmask newly written KV position in O(1)
+            # Unmask newly written KV position in O(1) (pure device-side)
+            slot.kv_bool_mask[:, :, :, cur_pos].fill_(False)
             slot.kv_mask[:, :, :, cur_pos].zero_()
 
             if use_graph:
@@ -256,7 +259,7 @@ class SpecializedEngine:
                     slot.token_ids,
                     self.kv_cache,
                     pos_index=slot.pos_index,
-                    seq_len_kv_tensor=slot.seq_len_kv,
+                    kv_bool_mask_static=slot.kv_bool_mask,
                     kv_mask_static=slot.kv_mask,
                 )
 

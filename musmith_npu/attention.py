@@ -144,42 +144,41 @@ def decode_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
-    seq_len_kv_tensor: torch.Tensor,
+    kv_bool_mask_static: torch.Tensor,
     kv_mask_static: torch.Tensor,
     num_q_heads: int,
     num_kv_heads: int,
     head_dim: int,
     backend: str = "auto",
 ) -> torch.Tensor:
-    """ACLGraph-safe single-token decode attention over static KV cache.
+    """ACLGraph-safe single-token decode attention over static KV cache (zero D2H sync!).
 
     Args:
         q: [B, Nq, 1, D]
         k_cache, v_cache: [B, Nkv, max_seq_len, D]
-        seq_len_kv_tensor: int64 tensor [B] on host or device holding valid KV length (pos + 1).
-        kv_mask_static: [1, 1, 1, max_seq_len] additive float/bf16 mask (0 for valid, -1e4 for pad),
-                        updated in-place before ACLGraph replay (used by masked_sdpa fallback).
+        kv_bool_mask_static: [1, 1, 1, max_seq_len] bool NPU tensor (True = masked, False = valid).
+        kv_mask_static: [1, 1, 1, max_seq_len] float32 additive mask (0 for valid, -1e4 for pad).
     """
     scale = 1.0 / math.sqrt(head_dim)
 
     if backend in ("auto", "fia") and HAS_TORCH_NPU and q.device.type == "npu":
         if hasattr(torch_npu, "npu_fused_infer_attention_score"):
-            # CANN FIA accepts actual_seq_lengths_kv as a 1D int64 tensor / list.
-            # When passed as a static tensor or inside ACLGraph, it reads only [0:seq_len_kv]!
+            # Pure device-side atten_mask avoids passing a device tensor to actual_seq_lengths_kv
+            # (which triggers LocalScalarDenseNpu D2H sync and breaks ACLGraph capture EE1016).
             out, _ = torch_npu.npu_fused_infer_attention_score(
                 q,
                 k_cache,
                 v_cache,
+                atten_mask=kv_bool_mask_static,
                 num_heads=num_q_heads,
                 num_key_value_heads=num_kv_heads,
                 input_layout="BNSD",
                 scale=scale,
-                actual_seq_lengths_kv=seq_len_kv_tensor,
+                sparse_mode=0,
             )
             return out
 
     # Universal ACLGraph-safe exact GQA fallback (uses static kv_mask_static, zero dynamic shapes!)
-    # Note: for B=1..4 with local_kv_heads=1, repeat_interleave is tiny.
     if num_q_heads != num_kv_heads:
         repeat = num_q_heads // num_kv_heads
         k_exp = k_cache.repeat_interleave(repeat, dim=1)

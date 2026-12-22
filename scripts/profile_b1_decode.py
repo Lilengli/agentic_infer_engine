@@ -72,7 +72,8 @@ def main() -> int:
     hidden = torch.randn((bsz, 1, engine.cfg.hidden_size), dtype=torch.bfloat16, device=dev)
     residual = torch.randn_like(hidden)
     pos_index = torch.tensor([args.kv_len], dtype=torch.int64, device=dev)
-    seq_len_kv = torch.full((bsz,), args.kv_len + 1, dtype=torch.int64, device=dev)
+    kv_bool_mask = torch.ones((1, 1, 1, eng_cfg.max_seq_len), dtype=torch.bool, device=dev)
+    kv_bool_mask[:, :, :, : args.kv_len + 1].fill_(False)
     kv_mask = torch.full((1, 1, 1, eng_cfg.max_seq_len), -1e4, dtype=torch.float32, device=dev)
     kv_mask[:, :, :, : args.kv_len + 1].zero_()
     cos, sin = engine.model.rotary.get_cos_sin_decode(pos_index)
@@ -87,7 +88,7 @@ def main() -> int:
     q_r, k_r = apply_rotary_pos_emb(q_h, k_h, cos, sin)
     k_cache, v_cache = engine.kv_cache.update_decode_static(0, k_r, v_h, pos_index, bsz=bsz)
     attn_o = decode_attention(
-        q_r, k_cache, v_cache, seq_len_kv, kv_mask,
+        q_r, k_cache, v_cache, kv_bool_mask, kv_mask,
         layer.local_q_heads, layer.local_kv_heads, layer.head_dim, backend=args.attn_backend
     )
     attn_flat = attn_o.transpose(1, 2).contiguous().view(bsz, 1, layer.q_local_dim)
@@ -119,7 +120,7 @@ def main() -> int:
     timings["4. Decode Attention"] = _timed(
         ctx,
         lambda: decode_attention(
-            q_r, k_cache, v_cache, seq_len_kv, kv_mask,
+            q_r, k_cache, v_cache, kv_bool_mask, kv_mask,
             layer.local_q_heads, layer.local_kv_heads, layer.head_dim, backend=args.attn_backend
         ),
         args.iters,
