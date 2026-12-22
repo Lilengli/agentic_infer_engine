@@ -71,6 +71,19 @@ class SpecializedQwen3MoE(nn.Module):
     def _route(self, x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute Top-K routing weights and expert indices in FP32 (matching HF Qwen3MoE)."""
         router_logits = F.linear(x_2d, self.gate_weight)  # [T, E]
+        if (
+            HAS_TORCH_NPU
+            and x_2d.device.type == "npu"
+            and hasattr(torch_npu, "npu_moe_gating_top_k_softmax")
+        ):
+            topk_weights, topk_indices, _ = torch_npu.npu_moe_gating_top_k_softmax(
+                router_logits.float(), finished=None, k=self.top_k
+            )
+            topk_indices = topk_indices.to(torch.int64)
+            if self.norm_topk_prob:
+                topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-12)
+            return topk_weights.to(x_2d.dtype), topk_indices
+
         routing_probs = F.softmax(router_logits.float(), dim=-1)
         topk_weights, topk_indices = torch.topk(routing_probs, self.top_k, dim=-1)  # [T, K]
         if self.norm_topk_prob:
