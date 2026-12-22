@@ -65,8 +65,7 @@ def load_custom_kernels(manifest_path: Optional[str] = None, verbose: bool = Fal
             _load_unique_opapi(entry.get("opapi_so", ""), idx)
             pybind_so = entry.get("pybind_so", "")
             if pybind_so and Path(pybind_so).is_file():
-                mod_name = f"musmith_custom_op_{idx}"
-                spec = importlib.util.spec_from_file_location(mod_name, pybind_so)
+                spec = importlib.util.spec_from_file_location("kernel_gen_ops", pybind_so)
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
                 for fn_name in entry.get("exports", []):
