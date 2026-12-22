@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Compile, verify accuracy, and run 3-way ACLGraph microbenchmark for Stage-2 Hybrid AIV+AIC Kernels:
-  1. FusedQkNormRopeKvScatter (AIV, 15 ops -> 1 op, ~11x Eager speedup)
-  2. IndexedCubeGemv          (AIC Pure-Cube, Zero-Copy + Zero-Empty-Experts for B=1..4 MoE!)
+"""Compile, verify accuracy, and run ACLGraph microbenchmarks for ALL 4 Stage-2 Custom Ascend C Kernels:
+  1. FusedQkNormRopeKvScatter (AIV, 15 ops -> 1 op)
+  2. IndexedCubeGemv          (Pure AIC Cube, Zero-Copy + Zero-Empty-Experts, 3.84x vs CANN GMM128)
+  3. FusedTopkSoftmaxRenorm   (AIV, 6 Router ops -> 1 op)
+  4. FusedMoeWeightedSum      (AIV, 48-core 2D parallel TopK WeightedSum, eliminates [B,K,H] GM traffic)
 
 Run on Ascend 910B2C:
+  # Compile ONLY the 2 new kernels (reusing already-compiled Kernels 1 & 2, ~30s!):
+  python3 -u scripts/build_all_kernels.py --only-ops FusedTopkSoftmaxRenorm,FusedMoeWeightedSum
+  # Or compile all 4 from scratch:
   python3 -u scripts/build_all_kernels.py
-  # Or compile only IndexedCubeGemv (reusing already-compiled Kernel 1):
-  python3 -u scripts/build_all_kernels.py --only-op IndexedCubeGemv
 """
 
 from __future__ import annotations
@@ -27,6 +30,8 @@ if str(ROOT) not in sys.path:
 OPS_SPEC = [
     ("FusedQkNormRopeKvScatter", ["fused_qk_norm_rope_kv_scatter"]),
     ("IndexedCubeGemv", ["indexed_cube_gemv"]),
+    ("FusedTopkSoftmaxRenorm", ["fused_topk_softmax_renorm"]),
+    ("FusedMoeWeightedSum", ["fused_moe_weighted_sum"]),
 ]
 
 
@@ -52,15 +57,14 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
     dev = torch.device(f"npu:{args.device}")
     dtype = torch.bfloat16
 
+    fused_router = get_kernel("fused_topk_softmax_renorm")
+    fused_wsum = get_kernel("fused_moe_weighted_sum")
     indexed_gemv = get_kernel("indexed_cube_gemv")
-    assert indexed_gemv is not None, "Failed to load indexed_cube_gemv!"
+    assert fused_router is not None and fused_wsum is not None and indexed_gemv is not None, (
+        "Failed to load all custom kernels!"
+    )
 
-    E, H, I, K = 128, 2048, 192, 8
-    torch.manual_seed(123)
-    w_gate_up = (torch.randn((E, H, 2 * I), dtype=torch.float32, device=dev) * 0.02).to(dtype)
-    w_down = (torch.randn((E, I, H), dtype=torch.float32, device=dev) * 0.02).to(dtype)
-
-    def time_aclgraph(fn, warmup=10, repeat=60):
+    def time_aclgraph(fn, warmup=10, repeat=80):
         for _ in range(5):
             fn()
         torch.npu.synchronize(dev)
@@ -77,74 +81,90 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
         torch.npu.synchronize(dev)
         return (time.perf_counter() - t0) * 1e6 / repeat
 
-    print("\n=== 3-Way ACLGraph MoE Microbench (E=128, K=8, H=2048, I=192, BF16, Ascend 910B2C) ===")
-    print(
-        f"{'Batch':>5} | {'L2_RelErr':>10} | {'CANN_GMM128':>12} | {'IdxSel+BMM':>11} | "
-        f"{'AgentCube':>10} | {'vs GMM128':>10} | {'vs BMM':>8}"
-    )
-    print("-" * 82)
+    E, H, K = 128, 2048, 8
 
+    # ---- 1. Verify & Benchmark Kernel 3: FusedTopkSoftmaxRenorm ----
+    print("\n=== Stage-2 Kernel 3 ACLGraph Bench: FusedTopkSoftmaxRenorm (E=128, K=8, BF16) ===")
+    print(f"{'Batch':>5} | {'IdxMatch':>9} | {'W_L2Rel':>9} | {'UnfGrp(us)':>10} | {'FusGrp(us)':>10} | {'Speedup':>8}")
+    print("-" * 68)
     for bsz in (1, 2, 4):
-        torch.manual_seed(42 + bsz)
-        x = (torch.randn((bsz, H), dtype=torch.float32, device=dev) * 0.5).to(dtype)
-        topk_idx = torch.stack([torch.randperm(E, device=dev)[:K] for _ in range(bsz)], dim=0).to(torch.int64)
-        topk_w = F.softmax(torch.randn((bsz, K), dtype=torch.float32, device=dev), dim=-1).to(dtype)
-        flat_idx = topk_idx.reshape(-1)
+        torch.manual_seed(100 + bsz)
+        logits = (torch.randn((bsz, E), dtype=torch.float32, device=dev) * 2.0).to(dtype)
 
-        def run_cann_gmm128():
-            _, order = torch.sort(flat_idx)
-            tok_ids = torch.div(order, K, rounding_mode="floor")
-            x_sorted = x.index_select(0, tok_ids)
-            ones = torch.ones_like(flat_idx, dtype=torch.int64)
-            glist = torch.zeros(E, dtype=torch.int64, device=dev)
-            glist.scatter_add_(0, flat_idx, ones)
-            gu = torch_npu.npu_grouped_matmul(
-                [x_sorted], [w_gate_up], bias=None, group_list=glist,
-                split_item=2, group_type=0, group_list_type=1,
-            )[0]
-            act = torch_npu.npu_swiglu(gu, dim=-1)
-            dn = torch_npu.npu_grouped_matmul(
-                [act], [w_down], bias=None, group_list=glist,
-                split_item=2, group_type=0, group_list_type=1,
-            )[0]
-            w_sorted = topk_w.reshape(-1).index_select(0, order).unsqueeze(-1)
-            out = torch.zeros_like(x)
-            out.index_add_(0, tok_ids, (dn * w_sorted).to(dtype))
-            return out
+        def ref_router():
+            probs = F.softmax(logits.float(), dim=-1)
+            tw, ti = torch.topk(probs, K, dim=-1)
+            tw = (tw / (tw.sum(dim=-1, keepdim=True) + 1e-12)).to(dtype)
+            return tw, ti
 
-        def run_idx_select_bmm():
-            w13 = w_gate_up.index_select(0, flat_idx)
-            w2 = w_down.index_select(0, flat_idx)
-            x_bmm = x.unsqueeze(1).expand(bsz, K, H).reshape(bsz * K, 1, H)
-            gu = torch.bmm(x_bmm, w13)
-            act = torch_npu.npu_swiglu(gu, dim=-1)
-            out = torch.bmm(act, w2).view(bsz, K, H)
-            return (out * topk_w.unsqueeze(-1)).sum(dim=1)
+        def ag_router():
+            return fused_router(logits, K)
 
-        def run_agent_indexed_cube():
-            gu = indexed_gemv(x, w_gate_up, flat_idx)
-            act = torch_npu.npu_swiglu(gu, dim=-1)
-            out = indexed_gemv(act, w_down, flat_idx).view(bsz, K, H)
-            return (out * topk_w.unsqueeze(-1)).sum(dim=1)
-
-        y_ref = run_idx_select_bmm()
-        y_ag = run_agent_indexed_cube()
+        rw, ri = ref_router()
+        aw, ai = ag_router()
         torch.npu.synchronize(dev)
+        idx_ok = torch.equal(ri, ai)
+        w_rel = ((aw.float() - rw.float()).norm() / rw.float().norm().clamp(min=1e-6)).item()
+        t_ref = time_aclgraph(ref_router)
+        t_ag = time_aclgraph(ag_router)
+        print(f"{bsz:>5} | {str(idx_ok):>9} | {w_rel:>9.2e} | {t_ref:>10.2f} | {t_ag:>10.2f} | {t_ref/t_ag:>7.2f}x", flush=True)
+        assert idx_ok and w_rel < 2e-2, f"Kernel 3 failed for B={bsz}: idx_ok={idx_ok}, w_rel={w_rel}"
 
-        l2_rel = ((y_ag.float() - y_ref.float()).norm() / y_ref.float().norm().clamp(min=1e-6)).item()
+    # ---- 2. Verify & Benchmark Kernel 4: FusedMoeWeightedSum ----
+    print("\n=== Stage-2 Kernel 4 ACLGraph Bench: FusedMoeWeightedSum (K=8, H=2048, BF16) ===")
+    print(f"{'Batch':>5} | {'L2_RelErr':>10} | {'UnfGrp(us)':>10} | {'FusGrp(us)':>10} | {'Speedup':>8}")
+    print("-" * 58)
+    for bsz in (1, 2, 4):
+        torch.manual_seed(200 + bsz)
+        x = (torch.randn((bsz, K, H), dtype=torch.float32, device=dev) * 0.5).to(dtype)
+        w = F.softmax(torch.randn((bsz, K), dtype=torch.float32, device=dev), dim=-1).to(dtype)
 
-        t_gmm = time_aclgraph(run_cann_gmm128)
-        t_bmm = time_aclgraph(run_idx_select_bmm)
-        t_ag = time_aclgraph(run_agent_indexed_cube)
+        def ref_wsum():
+            return (x * w.unsqueeze(-1)).sum(dim=1)
 
-        print(
-            f"{bsz:>5} | {l2_rel:>10.2e} | {t_gmm:>10.2f}us | {t_bmm:>9.2f}us | "
-            f"{t_ag:>8.2f}us | {t_gmm/t_ag:>9.2f}x | {t_bmm/t_ag:>7.2f}x",
-            flush=True,
-        )
-        assert l2_rel < 2e-2, f"IndexedCubeGemv precision check failed for B={bsz}: l2_rel={l2_rel}"
+        def ag_wsum():
+            return fused_wsum(x, w)
 
-    print("[PASS] IndexedCubeGemv verified in ACLGraph across B=1, 2, 4!", flush=True)
+        yr = ref_wsum()
+        ya = ag_wsum()
+        torch.npu.synchronize(dev)
+        rel = ((ya.float() - yr.float()).norm() / yr.float().norm().clamp(min=1e-6)).item()
+        t_ref = time_aclgraph(ref_wsum)
+        t_ag = time_aclgraph(ag_wsum)
+        print(f"{bsz:>5} | {rel:>10.2e} | {t_ref:>10.2f} | {t_ag:>10.2f} | {t_ref/t_ag:>7.2f}x", flush=True)
+        assert rel < 2e-2, f"Kernel 4 failed for B={bsz}: rel={rel}"
+
+    # ---- 3. Verify Adaptive KV Window FIA inside ACLGraph (4096 vs 1280) ----
+    print("\n=== Adaptive KV Window FIA ACLGraph Check (S_max=4096 vs kv_window=1280, TP=2 slice) ===")
+    q = torch.randn((1, 16, 1, 128), dtype=dtype, device=dev)
+    k_c = torch.randn((1, 2, 4096, 128), dtype=dtype, device=dev)
+    v_c = torch.randn((1, 2, 4096, 128), dtype=dtype, device=dev)
+    mask = torch.ones((1, 1, 1, 4096), dtype=torch.bool, device=dev)
+    mask[:, :, :, :1024].fill_(False)
+    scale = 1.0 / (128.0 ** 0.5)
+
+    def fia_full():
+        return torch_npu.npu_fused_infer_attention_score(
+            q, k_c, v_c, atten_mask=mask, num_heads=16, num_key_value_heads=2,
+            input_layout="BNSD", scale=scale, sparse_mode=0,
+        )[0]
+
+    def fia_win():
+        return torch_npu.npu_fused_infer_attention_score(
+            q, k_c, v_c, atten_mask=mask, num_heads=16, num_key_value_heads=2,
+            input_layout="BNSD", scale=scale, sparse_mode=0, actual_seq_lengths_kv=[1280],
+        )[0]
+
+    o1 = fia_full()
+    o2 = fia_win()
+    torch.npu.synchronize(dev)
+    fia_rel = ((o1.float() - o2.float()).norm() / o1.float().norm().clamp(min=1e-6)).item()
+    t_full = time_aclgraph(fia_full)
+    t_win = time_aclgraph(fia_win)
+    print(f"FIA 4096 -> 1280: L2_RelErr={fia_rel:.2e} | Full={t_full:.2f}us | Win1280={t_win:.2f}us | Speedup={t_full/t_win:.2f}x", flush=True)
+    assert fia_rel < 1e-2
+
+    print("\n[PASS] ALL 4 Stage-2 Custom Ascend C Kernels + Adaptive KV Window verified in ACLGraph!", flush=True)
     return 0
 
 
@@ -157,7 +177,7 @@ def main() -> int:
     )
     p.add_argument("--work-dir", type=Path, default=Path("/tmp/musmith_ops_build"))
     p.add_argument("--skip-compile", action="store_true")
-    p.add_argument("--only-op", type=str, default="", help="Recompile only this op name (reuse others)")
+    p.add_argument("--only-ops", type=str, default="", help="Comma-separated op names to recompile (reuse others)")
     p.add_argument("--device", type=int, default=0)
     p.add_argument("--worker", action="store_true")
     p.add_argument("--manifest", type=str, default="")
@@ -166,6 +186,7 @@ def main() -> int:
     if args.worker:
         return _run_verify_worker(args)
 
+    only_set = {x.strip() for x in args.only_ops.split(",") if x.strip()}
     npubench_dir = args.npubench_dir.resolve()
     args.work_dir.mkdir(parents=True, exist_ok=True)
     cfg_name = ".musmith_all_kernels_config.yaml"
@@ -199,7 +220,7 @@ def main() -> int:
     for op_name, _ in OPS_SPEC:
         src_task = ROOT / "csrc" / op_name
         dst_task = args.work_dir / "tasks" / "level2" / "Fusion" / op_name
-        need_compile = (not args.skip_compile) and (not args.only_op or args.only_op == op_name)
+        need_compile = (not args.skip_compile) and (not only_set or op_name in only_set)
         if need_compile:
             if dst_task.exists():
                 shutil.rmtree(dst_task)

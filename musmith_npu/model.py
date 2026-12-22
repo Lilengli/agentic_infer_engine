@@ -155,6 +155,7 @@ class Qwen3MoELayer(nn.Module):
         pos_index: torch.Tensor,
         kv_bool_mask_static: torch.Tensor,
         kv_mask_static: torch.Tensor,
+        kv_window: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """ACLGraph-safe single-token decode layer forward (hidden_states: [B, 1, H])."""
         bsz = hidden_states.shape[0]
@@ -201,6 +202,7 @@ class Qwen3MoELayer(nn.Module):
             num_kv_heads=self.local_kv_heads,
             head_dim=self.head_dim,
             backend=self.attn_backend,
+            kv_window=kv_window,
         )
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, 1, self.q_local_dim)
         attn_out = F.linear(attn_out, self.wo)
@@ -317,6 +319,7 @@ class Qwen3MoEModel(nn.Module):
         kv_bool_mask_static: torch.Tensor,
         kv_mask_static: torch.Tensor,
         return_logits: bool = False,
+        kv_window: Optional[int] = None,
     ) -> torch.Tensor:
         """ACLGraph-safe single-token decode forward: token_ids [B, 1] -> next_token [B]."""
         hidden = F.embedding(token_ids, self.embed_tokens)
@@ -336,6 +339,7 @@ class Qwen3MoEModel(nn.Module):
                 pos_index=pos_index,
                 kv_bool_mask_static=kv_bool_mask_static,
                 kv_mask_static=kv_mask_static,
+                kv_window=kv_window,
             )
 
         hidden, _ = fused_add_rms_norm(hidden, residual, self.norm_weight, self.cfg.rms_norm_eps)

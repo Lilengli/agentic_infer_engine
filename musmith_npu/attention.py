@@ -89,7 +89,9 @@ def apply_rotary_pos_emb(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply standard NeoX-style RoPE on BNSD tensors [B, N, S, D]."""
+    """Apply standard NeoX-style RoPE on BNSD tensors [B, N, S, D] (uses fused CANN rotary_mul on NPU)."""
+    if HAS_TORCH_NPU and q.device.type == "npu" and hasattr(torch_npu, "npu_rotary_mul"):
+        return torch_npu.npu_rotary_mul(q, cos, sin), torch_npu.npu_rotary_mul(k, cos, sin)
     q_embed = (q * cos) + (_rotate_half(q) * sin)
     k_embed = (k * cos) + (_rotate_half(k) * sin)
     return q_embed, k_embed
@@ -150,6 +152,7 @@ def decode_attention(
     num_kv_heads: int,
     head_dim: int,
     backend: str = "auto",
+    kv_window: Optional[int] = None,
 ) -> torch.Tensor:
     """ACLGraph-safe single-token decode attention over static KV cache (zero D2H sync!).
 
@@ -158,17 +161,13 @@ def decode_attention(
         k_cache, v_cache: [B, Nkv, max_seq_len, D]
         kv_bool_mask_static: [1, 1, 1, max_seq_len] bool NPU tensor (True = masked, False = valid).
         kv_mask_static: [1, 1, 1, max_seq_len] float32 additive mask (0 for valid, -1e4 for pad).
+        kv_window: optional static host int bounding valid KV scan length (avoids scanning full 4096!).
     """
     scale = 1.0 / math.sqrt(head_dim)
 
     if backend in ("auto", "fia") and HAS_TORCH_NPU and q.device.type == "npu":
         if hasattr(torch_npu, "npu_fused_infer_attention_score"):
-            # Pure device-side atten_mask avoids passing a device tensor to actual_seq_lengths_kv
-            # (which triggers LocalScalarDenseNpu D2H sync and breaks ACLGraph capture EE1016).
-            out, _ = torch_npu.npu_fused_infer_attention_score(
-                q,
-                k_cache,
-                v_cache,
+            kwargs = dict(
                 atten_mask=kv_bool_mask_static,
                 num_heads=num_q_heads,
                 num_key_value_heads=num_kv_heads,
@@ -176,6 +175,10 @@ def decode_attention(
                 scale=scale,
                 sparse_mode=0,
             )
+            if kv_window is not None and kv_window < k_cache.shape[2]:
+                # Static host Python list -> ZERO LocalScalarDenseNpu D2H sync, ACLGraph-safe!
+                kwargs["actual_seq_lengths_kv"] = [int(kv_window)] * q.shape[0]
+            out, _ = torch_npu.npu_fused_infer_attention_score(q, k_cache, v_cache, **kwargs)
             return out
 
     # Universal ACLGraph-safe exact GQA fallback (uses static kv_mask_static, zero dynamic shapes!)

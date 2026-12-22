@@ -110,18 +110,25 @@ class SpecializedEngine:
             device=ctx.device,
         )
 
-        # Exact-batch ACLGraph cache: only captures B that is actually used (e.g. 1, 2, 4) -> ZERO padding!
-        self._graph_slots: Dict[int, _DecodeGraphSlot] = {}
-        self._eager_slots: Dict[int, _DecodeGraphSlot] = {}
+        # Exact-(batch, kv_window) ACLGraph cache: avoids scanning full 4096 KV cache when seq <= 1280/2048!
+        self._graph_slots: Dict[tuple[int, int], _DecodeGraphSlot] = {}
+        self._eager_slots: Dict[tuple[int, int], _DecodeGraphSlot] = {}
         self._aclgraph_active = bool(engine_cfg.use_aclgraph and ctx.is_npu and hasattr(torch.npu, "NPUGraph"))
 
         barrier(ctx)
 
-    def _get_or_create_slot(self, bsz: int, for_graph: bool) -> _DecodeGraphSlot:
+    def _select_kv_window(self, needed_seq: int) -> int:
+        for bkt in (512, 1280, 2048, 4096, 8192):
+            if needed_seq <= bkt and bkt <= self.engine_cfg.max_seq_len:
+                return bkt
+        return self.engine_cfg.max_seq_len
+
+    def _get_or_create_slot(self, bsz: int, kv_window: int, for_graph: bool) -> _DecodeGraphSlot:
+        key = (bsz, kv_window)
         store = self._graph_slots if for_graph else self._eager_slots
-        if bsz not in store:
-            store[bsz] = _DecodeGraphSlot(bsz, self.engine_cfg.max_seq_len, self.ctx.device)
-        return store[bsz]
+        if key not in store:
+            store[key] = _DecodeGraphSlot(bsz, self.engine_cfg.max_seq_len, self.ctx.device)
+        return store[key]
 
     def _init_kv_mask_for_prefill(self, slot: _DecodeGraphSlot, prompt_len: int) -> None:
         slot.kv_bool_mask.fill_(True)
@@ -129,14 +136,15 @@ class SpecializedEngine:
         slot.kv_mask.fill_(-1e4)
         slot.kv_mask[:, :, :, :prompt_len].zero_()
 
-    def capture_decode_graph(self, bsz: int) -> bool:
-        """Capture ONE static ACLGraph for exact batch size `bsz` (no power-of-2 padding)."""
+    def capture_decode_graph(self, bsz: int, kv_window: int) -> bool:
+        """Capture ONE static ACLGraph for exact (batch_size, kv_window) (zero padding + tight KV scan)."""
         if not self._aclgraph_active:
             return False
-        if bsz in self._graph_slots and self._graph_slots[bsz].graph is not None:
+        key = (bsz, kv_window)
+        if key in self._graph_slots and self._graph_slots[key].graph is not None:
             return True
 
-        slot = self._get_or_create_slot(bsz, for_graph=True)
+        slot = self._get_or_create_slot(bsz, kv_window, for_graph=True)
         slot.token_ids.fill_(1)
         slot.pos_index.fill_(1)
         slot.kv_bool_mask.fill_(True)
@@ -153,6 +161,7 @@ class SpecializedEngine:
                 pos_index=slot.pos_index,
                 kv_bool_mask_static=slot.kv_bool_mask,
                 kv_mask_static=slot.kv_mask,
+                kv_window=kv_window,
             )
         synchronize(self.ctx)
         barrier(self.ctx)
@@ -166,17 +175,21 @@ class SpecializedEngine:
                     pos_index=slot.pos_index,
                     kv_bool_mask_static=slot.kv_bool_mask,
                     kv_mask_static=slot.kv_mask,
+                    kv_window=kv_window,
                 )
             synchronize(self.ctx)
             slot.graph = g
             if self.verbose and self.ctx.is_main:
-                print(f"[engine] Captured exact ACLGraph for B={bsz} (zero padding!)", flush=True)
+                print(
+                    f"[engine] Captured exact ACLGraph for B={bsz}, kv_window={kv_window} (zero padding!)",
+                    flush=True,
+                )
             return True
         except Exception as e:
             if self.ctx.is_main:
                 print(
-                    f"[engine][WARN] ACLGraph capture failed for B={bsz} ({type(e).__name__}: {e}). "
-                    f"Falling back to Eager decode.",
+                    f"[engine][WARN] ACLGraph capture failed for B={bsz}, kv_window={kv_window} "
+                    f"({type(e).__name__}: {e}). Falling back to Eager decode.",
                     flush=True,
                 )
             self._aclgraph_active = False
@@ -201,9 +214,12 @@ class SpecializedEngine:
                 f"> max_seq_len ({self.engine_cfg.max_seq_len})"
             )
 
+        # Select tight KV window bucket (e.g. 1280 for 1024+128 instead of scanning full 4096!)
+        kv_window = self._select_kv_window(prompt_len + max_new_tokens)
+
         # Ensure graph is captured before timed run
-        use_graph = self._aclgraph_active and self.capture_decode_graph(bsz)
-        slot = self._get_or_create_slot(bsz, for_graph=use_graph)
+        use_graph = self._aclgraph_active and self.capture_decode_graph(bsz, kv_window)
+        slot = self._get_or_create_slot(bsz, kv_window, for_graph=use_graph)
 
         prompt_dev = prompt_ids.to(device=self.ctx.device, dtype=torch.int64, non_blocking=True)
         self.kv_cache.reset()
@@ -263,6 +279,7 @@ class SpecializedEngine:
                     pos_index=slot.pos_index,
                     kv_bool_mask_static=slot.kv_bool_mask,
                     kv_mask_static=slot.kv_mask,
+                    kv_window=kv_window,
                 )
 
             out_dev[:, step].copy_(next_tok)

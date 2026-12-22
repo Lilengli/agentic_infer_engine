@@ -70,6 +70,17 @@ class SpecializedQwen3MoE(nn.Module):
     def _route(self, x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute Top-K routing weights and expert indices in FP32 (matching HF Qwen3MoE)."""
         router_logits = F.linear(x_2d, self.gate_weight)  # [T, E]
+        fused_router = get_kernel("fused_topk_softmax_renorm")
+        if (
+            fused_router is not None
+            and self.norm_topk_prob
+            and x_2d.device.type == "npu"
+            and router_logits.dtype == torch.bfloat16
+            and x_2d.shape[0] <= 16
+        ):
+            topk_weights, topk_indices = fused_router(router_logits, self.top_k)
+            return topk_weights, topk_indices
+
         routing_probs = F.softmax(router_logits.float(), dim=-1)
         topk_weights, topk_indices = torch.topk(routing_probs, self.top_k, dim=-1)  # [T, K]
         if self.norm_topk_prob:
@@ -183,6 +194,7 @@ class SpecializedQwen3MoE(nn.Module):
     ) -> torch.Tensor:
         """Stage-2 Pure-AIC Zero-Copy Zero-Empty-Expert Decode MoE (B=1..4, ACLGraph-safe)."""
         indexed_gemv = get_kernel("indexed_cube_gemv")
+        fused_wsum = get_kernel("fused_moe_weighted_sum")
         num_tokens = x_2d.shape[0]
         flat_idx = topk_indices.reshape(-1)  # [B * K] int64
 
@@ -191,6 +203,9 @@ class SpecializedQwen3MoE(nn.Module):
         act = self._swiglu(gate_up)  # [B*K, I]
         # 2. Down: [B*K, I] x [E, I, H] via flat_idx -> [B*K, H] (ZERO weight copy!)
         out = indexed_gemv(act, self.w_down, flat_idx).view(num_tokens, self.top_k, self.hidden_size)
+        # 3. Fused TopK Weighted Sum (Kernel 4: 48-AIV parallel, eliminates intermediate [B,K,H] GM traffic!)
+        if fused_wsum is not None:
+            return fused_wsum(out, topk_weights)
         return (out * topk_weights.unsqueeze(-1)).sum(dim=1)
 
     def forward(self, x: torch.Tensor, is_decode: bool = False) -> torch.Tensor:
