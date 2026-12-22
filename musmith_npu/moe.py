@@ -244,7 +244,7 @@ class SpecializedQwen3MoE(nn.Module):
 
         gate_up = torch_npu.npu_grouped_matmul(
             [xq_sorted], [self.w_gate_up_i8], bias=None,
-            scale=[self.w_gate_up_scale], per_token_scale=[xsc_sorted],
+            scale=[self.w_gate_up_scale.to(x_2d.dtype)], per_token_scale=[xsc_sorted],
             group_list=group_list, split_item=2, group_type=0, group_list_type=1,
             output_dtype=x_2d.dtype,
         )[0]
@@ -252,7 +252,7 @@ class SpecializedQwen3MoE(nn.Module):
         act_q, act_sc = dynamic_quant_per_token(act)
         down = torch_npu.npu_grouped_matmul(
             [act_q], [self.w_down_i8], bias=None,
-            scale=[self.w_down_scale], per_token_scale=[act_sc],
+            scale=[self.w_down_scale.to(x_2d.dtype)], per_token_scale=[act_sc],
             group_list=group_list, split_item=2, group_type=0, group_list_type=1,
             output_dtype=x_2d.dtype,
         )[0]

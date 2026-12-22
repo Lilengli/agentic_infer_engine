@@ -137,13 +137,13 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
             glist = torch.zeros(E, dtype=torch.int64, device=dev)
             glist.scatter_add_(0, flat_idx, ones)
             gu = torch_npu.npu_grouped_matmul(
-                [xq_s], [w13_i8], bias=None, scale=[w13_sc], per_token_scale=[xsc_s],
+                [xq_s], [w13_i8], bias=None, scale=[w13_sc.to(dtype)], per_token_scale=[xsc_s],
                 group_list=glist, split_item=2, group_type=0, group_list_type=1, output_dtype=dtype,
             )[0]
             act = torch_npu.npu_swiglu(gu, dim=-1)
             aq, asc = torch_npu.npu_dynamic_quant(act)
             dn = torch_npu.npu_grouped_matmul(
-                [aq], [w2_i8], bias=None, scale=[w2_sc], per_token_scale=[asc],
+                [aq], [w2_i8], bias=None, scale=[w2_sc.to(dtype)], per_token_scale=[asc],
                 group_list=glist, split_item=2, group_type=0, group_list_type=1, output_dtype=dtype,
             )[0]
             w_s = topk_w.reshape(-1).index_select(0, order).unsqueeze(-1)
