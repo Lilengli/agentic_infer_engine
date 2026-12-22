@@ -31,7 +31,7 @@ class Qwen3MoELayer(nn.Module):
         ctx: DistContext,
         dtype: torch.dtype,
         attn_backend: str = "auto",
-        moe_decode_impl: str = "compact_bmm",
+        moe_decode_impl: str = "cube_gmm",
     ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
@@ -222,7 +222,7 @@ class Qwen3MoEModel(nn.Module):
         max_seq_len: int = 8192,
         dtype: torch.dtype = torch.bfloat16,
         attn_backend: str = "auto",
-        moe_decode_impl: str = "compact_bmm",
+        moe_decode_impl: str = "cube_gmm",
     ) -> None:
         super().__init__()
         self.cfg = cfg

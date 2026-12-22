@@ -25,7 +25,7 @@ class EngineConfig:
     dtype: torch.dtype = torch.bfloat16
     use_aclgraph: bool = True
     attn_backend: str = "auto"         # "auto" | "fia" | "sdpa"
-    moe_decode_impl: str = "compact_bmm"
+    moe_decode_impl: str = "cube_gmm"
 
 
 @dataclass

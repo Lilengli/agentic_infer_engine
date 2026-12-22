@@ -136,8 +136,8 @@ def load_qwen3_moe_weights(
             reader.get_tensor(f"{prefix}.mlp.gate.weight").to(dtype=dtype, device=dev)
         )
 
-        # Stack all 128 experts on CPU per layer in native row-major [E, 2*I_local, H] and [E, H, I_local]
-        # (ZERO load-time transpose; optimal contiguous HBM bursts for both Zero-Copy Ascend C & F.linear!)
+        # Stack all 128 experts on CPU per layer as [E, H, 2*I_local] and [E, I_local, H]
+        # (Zero runtime transpose for Cube npu_grouped_matmul & compact bmm!)
         w13_list = []
         w2_list = []
         for e_idx in range(cfg.num_experts):
@@ -145,8 +145,8 @@ def load_qwen3_moe_weights(
             wg = reader.get_row_slice(f"{ep}.gate_proj.weight", i_s, i_e)   # [I_local, H]
             wu = reader.get_row_slice(f"{ep}.up_proj.weight", i_s, i_e)     # [I_local, H]
             wd = reader.get_col_slice(f"{ep}.down_proj.weight", i_s, i_e)   # [H, I_local]
-            w13_list.append(torch.cat([wg, wu], dim=0).contiguous())
-            w2_list.append(wd.contiguous())
+            w13_list.append(torch.cat([wg, wu], dim=0).transpose(0, 1).contiguous())
+            w2_list.append(wd.transpose(0, 1).contiguous())
 
         moe.w_gate_up.copy_(torch.stack(w13_list, dim=0).to(dtype=dtype, device=dev))
         moe.w_down.copy_(torch.stack(w2_list, dim=0).to(dtype=dtype, device=dev))
