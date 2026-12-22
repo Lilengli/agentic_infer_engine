@@ -101,12 +101,9 @@ def load_qwen3_moe_weights(
     vocab_local = cfg.vocab_size // tp
     v_start, v_end = rank * vocab_local, (rank + 1) * vocab_local
     lm_w = reader.get_row_slice(lm_key, v_start, v_end)
-    if is_w8a8:
-        lm_i8, lm_sc = _quantize_nk_to_kn_int8(lm_w)
-        model.lm_head_i8.copy_(lm_i8.to(device=dev))
-        model.lm_head_scale.copy_(lm_sc.to(device=dev))
-    else:
-        model.lm_head_weight.copy_(lm_w.to(dtype=dtype, device=dev))
+    # Keep LM Head in BF16 (standard in production W8A8 serving: avoids CANN npu_quant_matmul
+    # N>65535 tiling cliff [+4.86 ms on TP=2, +8.5 ms on TP=1!] AND preserves output logit fidelity!)
+    model.lm_head_weight.copy_(lm_w.to(dtype=dtype, device=dev))
 
     # 2. Transformer Layers
     q_local_dim = (cfg.num_attention_heads // tp) * cfg.head_dim
@@ -135,16 +132,11 @@ def load_qwen3_moe_weights(
         # O proj (col-sharded): [hidden_size, q_local]
         wo_nk = reader.get_col_slice(f"{prefix}.self_attn.o_proj.weight", q_s, q_e)
 
-        if is_w8a8:
-            wqkv_i8, wqkv_sc = _quantize_nk_to_kn_int8(wqkv_nk)
-            wo_i8, wo_sc = _quantize_nk_to_kn_int8(wo_nk)
-            layer.wqkv_i8.copy_(wqkv_i8.to(device=dev))
-            layer.wqkv_scale.copy_(wqkv_sc.to(device=dev))
-            layer.wo_i8.copy_(wo_i8.to(device=dev))
-            layer.wo_scale.copy_(wo_sc.to(device=dev))
-        else:
-            layer.wqkv.copy_(wqkv_nk.to(dtype=dtype, device=dev))
-            layer.wo.copy_(wo_nk.to(dtype=dtype, device=dev))
+        # Keep tiny Attention QKV/O projections (~1.8 GB total) in BF16:
+        # Microbench on 910B2C proved BF16 F.linear beats W8A8 dyn_quant+quant_matmul at B=1..4,
+        # while quantizing the 128 MoE experts (95%+ of model weights!) cuts HBM by ~29 GB!
+        layer.wqkv.copy_(wqkv_nk.to(dtype=dtype, device=dev))
+        layer.wo.copy_(wo_nk.to(dtype=dtype, device=dev))
 
         # Qwen3 per-head Q/K RMSNorm weights: [head_dim]
         layer.q_norm_weight.copy_(

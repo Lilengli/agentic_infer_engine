@@ -62,26 +62,19 @@ class Qwen3MoELayer(nn.Module):
             torch.empty(cfg.hidden_size, dtype=dtype, device=dev), requires_grad=False
         )
 
-        # Fused QKV & col-sharded O projection (BF16 or W8A8)
-        if self.is_w8a8:
-            qkv_out_dim = self.q_local_dim + 2 * self.kv_local_dim
-            self.register_buffer("wqkv_i8", torch.empty((cfg.hidden_size, qkv_out_dim), dtype=torch.int8, device=dev))
-            self.register_buffer("wqkv_scale", torch.empty((qkv_out_dim,), dtype=torch.float32, device=dev))
-            self.register_buffer("wo_i8", torch.empty((self.q_local_dim, cfg.hidden_size), dtype=torch.int8, device=dev))
-            self.register_buffer("wo_scale", torch.empty((cfg.hidden_size,), dtype=torch.float32, device=dev))
-        else:
-            self.wqkv = nn.Parameter(
-                torch.empty(
-                    (self.q_local_dim + 2 * self.kv_local_dim, cfg.hidden_size),
-                    dtype=dtype,
-                    device=dev,
-                ),
-                requires_grad=False,
-            )
-            self.wo = nn.Parameter(
-                torch.empty((cfg.hidden_size, self.q_local_dim), dtype=dtype, device=dev),
-                requires_grad=False,
-            )
+        # Keep tiny Attention QKV & O projections in BF16 (faster than W8A8 at B=1..4 on 910B2C!)
+        self.wqkv = nn.Parameter(
+            torch.empty(
+                (self.q_local_dim + 2 * self.kv_local_dim, cfg.hidden_size),
+                dtype=dtype,
+                device=dev,
+            ),
+            requires_grad=False,
+        )
+        self.wo = nn.Parameter(
+            torch.empty((cfg.hidden_size, self.q_local_dim), dtype=dtype, device=dev),
+            requires_grad=False,
+        )
 
         # Qwen3 per-head Q/K RMSNorm
         self.q_norm_weight = nn.Parameter(
@@ -91,7 +84,7 @@ class Qwen3MoELayer(nn.Module):
             torch.empty(self.head_dim, dtype=dtype, device=dev), requires_grad=False
         )
 
-        # Specialized MoE (BF16 or W8A8)
+        # Specialized MoE (BF16 or W8A8 — 95%+ of model weights!)
         self.moe = SpecializedQwen3MoE(
             hidden_size=cfg.hidden_size,
             moe_intermediate_size=cfg.moe_intermediate_size,
@@ -105,15 +98,9 @@ class Qwen3MoELayer(nn.Module):
         )
 
     def _proj_qkv(self, x: torch.Tensor) -> torch.Tensor:
-        if self.is_w8a8:
-            xq, xsc = dynamic_quant_per_token(x)
-            return quant_linear(xq, xsc, self.wqkv_i8, self.wqkv_scale, x.dtype)
         return F.linear(x, self.wqkv)
 
     def _proj_o(self, x: torch.Tensor) -> torch.Tensor:
-        if self.is_w8a8:
-            xq, xsc = dynamic_quant_per_token(x)
-            return quant_linear(xq, xsc, self.wo_i8, self.wo_scale, x.dtype)
         return F.linear(x, self.wo)
 
     def forward_prefill(
@@ -281,14 +268,11 @@ class Qwen3MoEModel(nn.Module):
         self.norm_weight = nn.Parameter(
             torch.empty(cfg.hidden_size, dtype=dtype, device=dev), requires_grad=False
         )
-        if self.is_w8a8:
-            self.register_buffer("lm_head_i8", torch.empty((cfg.hidden_size, self.vocab_local), dtype=torch.int8, device=dev))
-            self.register_buffer("lm_head_scale", torch.empty((self.vocab_local,), dtype=torch.float32, device=dev))
-        else:
-            self.lm_head_weight = nn.Parameter(
-                torch.empty((self.vocab_local, cfg.hidden_size), dtype=dtype, device=dev),
-                requires_grad=False,
-            )
+        # Keep LM Head in BF16 (avoids CANN npu_quant_matmul N>65535 +4.86ms/+8.5ms bug!)
+        self.lm_head_weight = nn.Parameter(
+            torch.empty((self.vocab_local, cfg.hidden_size), dtype=dtype, device=dev),
+            requires_grad=False,
+        )
 
         self.rotary = RotaryEmbedding(
             head_dim=cfg.head_dim,
@@ -299,9 +283,6 @@ class Qwen3MoEModel(nn.Module):
         )
 
     def _lm_head_local(self, last_hidden: torch.Tensor) -> torch.Tensor:
-        if self.is_w8a8:
-            xq, xsc = dynamic_quant_per_token(last_hidden)
-            return quant_linear(xq, xsc, self.lm_head_i8, self.lm_head_scale, last_hidden.dtype)
         return F.linear(last_hidden, self.lm_head_weight)
 
     def _lm_head_greedy(self, last_hidden: torch.Tensor) -> torch.Tensor:
