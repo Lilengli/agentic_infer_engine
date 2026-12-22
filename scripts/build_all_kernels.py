@@ -25,8 +25,8 @@ if str(ROOT) not in sys.path:
 
 OPS_SPEC = [
     ("FusedQkNormRopeKvScatter", ["fused_qk_norm_rope_kv_scatter"]),
-    ("FusedZeroCopyMoEGateUp", ["fused_zero_copy_moe_gate_up"]),
-    ("FusedZeroCopyMoEDown", ["fused_zero_copy_moe_down"]),
+    ("FusedZeroCopyMoeGateUp", ["fused_zero_copy_moe_gate_up"]),
+    ("FusedZeroCopyMoeDown", ["fused_zero_copy_moe_down"]),
 ]
 
 

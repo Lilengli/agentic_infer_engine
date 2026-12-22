@@ -23,7 +23,7 @@ at::Tensor fused_zero_copy_moe_gate_up(
     int64_t top_k = topk_indices.size(1);
     int64_t inter = w_gate_up.size(1) / 2;
     at::Tensor act = torch::empty({bsz, top_k, inter}, x.options());
-    EXEC_NPU_CMD(aclnnFusedZeroCopyMoEGateUp, x, w_gate_up, topk_indices, act);
+    EXEC_NPU_CMD(aclnnFusedZeroCopyMoeGateUp, x, w_gate_up, topk_indices, act);
     return act;
 }
 

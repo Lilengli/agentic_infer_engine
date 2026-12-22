@@ -23,7 +23,7 @@ at::Tensor fused_zero_copy_moe_down(
     int64_t bsz = act.size(0);
     int64_t hidden = w_down.size(1);
     at::Tensor out = torch::empty({bsz, hidden}, act.options());
-    EXEC_NPU_CMD(aclnnFusedZeroCopyMoEDown, act, w_down, topk_indices, topk_weights, out);
+    EXEC_NPU_CMD(aclnnFusedZeroCopyMoeDown, act, w_down, topk_indices, topk_weights, out);
     return out;
 }
 
