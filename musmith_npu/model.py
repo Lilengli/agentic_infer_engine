@@ -20,7 +20,7 @@ from .config import Qwen3MoEConfig
 from .dist_utils import DistContext, all_gather_concat, all_reduce_sum
 from .kernels import get_kernel, load_custom_kernels
 from .kv_cache import StaticKVCache
-from .moe import SpecializedQwen3MoE
+from .moe import SpecializedQwen3MoE, dynamic_quant_per_token, quant_linear
 
 
 class Qwen3MoELayer(nn.Module):
@@ -32,12 +32,15 @@ class Qwen3MoELayer(nn.Module):
         dtype: torch.dtype,
         attn_backend: str = "auto",
         moe_decode_impl: str = "cube_gmm",
+        quant: str = "bf16",
     ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
         self.cfg = cfg
         self.ctx = ctx
         self.attn_backend = attn_backend
+        self.quant = quant
+        self.is_w8a8 = (quant == "w8a8")
 
         tp = ctx.world_size
         assert cfg.num_attention_heads % tp == 0
@@ -59,19 +62,26 @@ class Qwen3MoELayer(nn.Module):
             torch.empty(cfg.hidden_size, dtype=dtype, device=dev), requires_grad=False
         )
 
-        # Fused QKV & col-sharded O projection
-        self.wqkv = nn.Parameter(
-            torch.empty(
-                (self.q_local_dim + 2 * self.kv_local_dim, cfg.hidden_size),
-                dtype=dtype,
-                device=dev,
-            ),
-            requires_grad=False,
-        )
-        self.wo = nn.Parameter(
-            torch.empty((cfg.hidden_size, self.q_local_dim), dtype=dtype, device=dev),
-            requires_grad=False,
-        )
+        # Fused QKV & col-sharded O projection (BF16 or W8A8)
+        if self.is_w8a8:
+            qkv_out_dim = self.q_local_dim + 2 * self.kv_local_dim
+            self.register_buffer("wqkv_i8", torch.empty((cfg.hidden_size, qkv_out_dim), dtype=torch.int8, device=dev))
+            self.register_buffer("wqkv_scale", torch.empty((qkv_out_dim,), dtype=torch.float32, device=dev))
+            self.register_buffer("wo_i8", torch.empty((self.q_local_dim, cfg.hidden_size), dtype=torch.int8, device=dev))
+            self.register_buffer("wo_scale", torch.empty((cfg.hidden_size,), dtype=torch.float32, device=dev))
+        else:
+            self.wqkv = nn.Parameter(
+                torch.empty(
+                    (self.q_local_dim + 2 * self.kv_local_dim, cfg.hidden_size),
+                    dtype=dtype,
+                    device=dev,
+                ),
+                requires_grad=False,
+            )
+            self.wo = nn.Parameter(
+                torch.empty((cfg.hidden_size, self.q_local_dim), dtype=dtype, device=dev),
+                requires_grad=False,
+            )
 
         # Qwen3 per-head Q/K RMSNorm
         self.q_norm_weight = nn.Parameter(
@@ -81,7 +91,7 @@ class Qwen3MoELayer(nn.Module):
             torch.empty(self.head_dim, dtype=dtype, device=dev), requires_grad=False
         )
 
-        # TP=4 Specialized MoE
+        # Specialized MoE (BF16 or W8A8)
         self.moe = SpecializedQwen3MoE(
             hidden_size=cfg.hidden_size,
             moe_intermediate_size=cfg.moe_intermediate_size,
@@ -91,7 +101,20 @@ class Qwen3MoELayer(nn.Module):
             ctx=ctx,
             dtype=dtype,
             decode_impl=moe_decode_impl,
+            quant=quant,
         )
+
+    def _proj_qkv(self, x: torch.Tensor) -> torch.Tensor:
+        if self.is_w8a8:
+            xq, xsc = dynamic_quant_per_token(x)
+            return quant_linear(xq, xsc, self.wqkv_i8, self.wqkv_scale, x.dtype)
+        return F.linear(x, self.wqkv)
+
+    def _proj_o(self, x: torch.Tensor) -> torch.Tensor:
+        if self.is_w8a8:
+            xq, xsc = dynamic_quant_per_token(x)
+            return quant_linear(xq, xsc, self.wo_i8, self.wo_scale, x.dtype)
+        return F.linear(x, self.wo)
 
     def forward_prefill(
         self,
@@ -110,7 +133,7 @@ class Qwen3MoELayer(nn.Module):
         )
 
         # 2. Fused QKV projection -> [B, S, q_local + 2*kv_local]
-        qkv = F.linear(normed, self.wqkv)
+        qkv = self._proj_qkv(normed)
         q, k, v = torch.split(qkv, [self.q_local_dim, self.kv_local_dim, self.kv_local_dim], dim=-1)
 
         # Reshape to [B, S, N, D] for per-head QK-RMSNorm, then transpose to BNSD [B, N, S, D]
@@ -133,7 +156,7 @@ class Qwen3MoELayer(nn.Module):
             backend=self.attn_backend,
         )
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.q_local_dim)
-        attn_out = F.linear(attn_out, self.wo)
+        attn_out = self._proj_o(attn_out)
         attn_out = all_reduce_sum(attn_out, self.ctx)
 
         # 5. Post-Attention RMSNorm + MoE
@@ -166,7 +189,7 @@ class Qwen3MoELayer(nn.Module):
         )
 
         # 2. Fused QKV projection -> [B, 1, q_local + 2*kv_local]
-        qkv = F.linear(normed, self.wqkv)
+        qkv = self._proj_qkv(normed)
 
         # 3. QK-Norm + RoPE + Static KV Scatter (Stage-2 Agent Fused Ascend C Kernel when available!)
         fused_qk_rope_kv = get_kernel("fused_qk_norm_rope_kv_scatter")
@@ -205,7 +228,7 @@ class Qwen3MoELayer(nn.Module):
             kv_window=kv_window,
         )
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, 1, self.q_local_dim)
-        attn_out = F.linear(attn_out, self.wo)
+        attn_out = self._proj_o(attn_out)
         attn_out = all_reduce_sum(attn_out, self.ctx)
 
         # 5. Fused Add + Post-Attn RMSNorm + Zero-Skip Compact MoE
@@ -225,12 +248,15 @@ class Qwen3MoEModel(nn.Module):
         dtype: torch.dtype = torch.bfloat16,
         attn_backend: str = "auto",
         moe_decode_impl: str = "cube_gmm",
+        quant: str = "bf16",
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.ctx = ctx
         self.dtype = dtype
         self.max_seq_len = max_seq_len
+        self.quant = quant
+        self.is_w8a8 = (quant == "w8a8")
         self.vocab_local = cfg.vocab_size // ctx.world_size
 
         dev = ctx.device
@@ -247,6 +273,7 @@ class Qwen3MoEModel(nn.Module):
                     dtype=dtype,
                     attn_backend=attn_backend,
                     moe_decode_impl=moe_decode_impl,
+                    quant=quant,
                 )
                 for i in range(cfg.num_hidden_layers)
             ]
@@ -254,10 +281,14 @@ class Qwen3MoEModel(nn.Module):
         self.norm_weight = nn.Parameter(
             torch.empty(cfg.hidden_size, dtype=dtype, device=dev), requires_grad=False
         )
-        self.lm_head_weight = nn.Parameter(
-            torch.empty((self.vocab_local, cfg.hidden_size), dtype=dtype, device=dev),
-            requires_grad=False,
-        )
+        if self.is_w8a8:
+            self.register_buffer("lm_head_i8", torch.empty((cfg.hidden_size, self.vocab_local), dtype=torch.int8, device=dev))
+            self.register_buffer("lm_head_scale", torch.empty((self.vocab_local,), dtype=torch.float32, device=dev))
+        else:
+            self.lm_head_weight = nn.Parameter(
+                torch.empty((self.vocab_local, cfg.hidden_size), dtype=dtype, device=dev),
+                requires_grad=False,
+            )
 
         self.rotary = RotaryEmbedding(
             head_dim=cfg.head_dim,
@@ -267,9 +298,15 @@ class Qwen3MoEModel(nn.Module):
             device=dev,
         )
 
+    def _lm_head_local(self, last_hidden: torch.Tensor) -> torch.Tensor:
+        if self.is_w8a8:
+            xq, xsc = dynamic_quant_per_token(last_hidden)
+            return quant_linear(xq, xsc, self.lm_head_i8, self.lm_head_scale, last_hidden.dtype)
+        return F.linear(last_hidden, self.lm_head_weight)
+
     def _lm_head_greedy(self, last_hidden: torch.Tensor) -> torch.Tensor:
         """Vocab-sharded greedy argmax: exchanges only [B, 1] val+idx instead of 151K logits."""
-        local_logits = F.linear(last_hidden, self.lm_head_weight)  # [B, vocab_local]
+        local_logits = self._lm_head_local(last_hidden)  # [B, vocab_local]
         local_vals, local_idx = local_logits.max(dim=-1, keepdim=True)
         global_idx = local_idx + (self.ctx.rank * self.vocab_local)
 
@@ -282,7 +319,7 @@ class Qwen3MoEModel(nn.Module):
         return all_idx.gather(-1, best_rank).squeeze(-1)            # [B]
 
     def _lm_head_full_logits(self, last_hidden: torch.Tensor) -> torch.Tensor:
-        local_logits = F.linear(last_hidden, self.lm_head_weight)
+        local_logits = self._lm_head_local(last_hidden)
         return all_gather_concat(local_logits, self.ctx, dim=-1)
 
     @torch.inference_mode()

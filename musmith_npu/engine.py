@@ -26,6 +26,7 @@ class EngineConfig:
     use_aclgraph: bool = True
     attn_backend: str = "auto"         # "auto" | "fia" | "sdpa"
     moe_decode_impl: str = "cube_gmm"
+    quant: str = "bf16"                # "bf16" | "w8a8"
 
 
 @dataclass
@@ -75,8 +76,8 @@ class SpecializedEngine:
             print(
                 f"[engine] Building Qwen3-30B-A3B (L={self.cfg.num_hidden_layers}, "
                 f"H={self.cfg.hidden_size}, E={self.cfg.num_experts}, K={self.cfg.num_experts_per_tok}, "
-                f"TP={ctx.world_size}, max_B={engine_cfg.max_batch_size}, max_S={engine_cfg.max_seq_len}, "
-                f"aclgraph={engine_cfg.use_aclgraph}, attn={engine_cfg.attn_backend})",
+                f"TP={ctx.world_size}, quant={engine_cfg.quant}, max_B={engine_cfg.max_batch_size}, "
+                f"max_S={engine_cfg.max_seq_len}, aclgraph={engine_cfg.use_aclgraph}, attn={engine_cfg.attn_backend})",
                 flush=True,
             )
 
@@ -87,6 +88,7 @@ class SpecializedEngine:
             dtype=engine_cfg.dtype,
             attn_backend=engine_cfg.attn_backend,
             moe_decode_impl=engine_cfg.moe_decode_impl,
+            quant=engine_cfg.quant,
         )
 
         if load_weights:
@@ -96,6 +98,7 @@ class SpecializedEngine:
                 self.cfg,
                 ctx,
                 dtype=engine_cfg.dtype,
+                quant=engine_cfg.quant,
                 verbose=verbose,
             )
 

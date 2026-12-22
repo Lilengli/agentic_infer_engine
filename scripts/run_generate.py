@@ -31,6 +31,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-seq-len", type=int, default=4096)
     p.add_argument("--no-aclgraph", action="store_true", help="Disable ACLGraph (run Eager mode)")
     p.add_argument("--attn-backend", type=str, default="auto", choices=["auto", "fia", "sdpa"])
+    p.add_argument("--quant", type=str, default="bf16", choices=["bf16", "w8a8"])
     p.add_argument("--skip-text-demo", action="store_true")
     return p.parse_args()
 
@@ -49,6 +50,7 @@ def main() -> int:
         dtype=torch.bfloat16,
         use_aclgraph=not args.no_aclgraph,
         attn_backend=args.attn_backend,
+        quant=args.quant,
     )
     engine = SpecializedEngine(eng_cfg, ctx)
 
@@ -69,7 +71,7 @@ def main() -> int:
     # 2. Scenario-1 Standardized Benchmark (B = 1, 2, 4, fixed prompt_len & gen_len)
     if ctx.is_main:
         mode = "ACLGraph" if engine._aclgraph_active else "Eager"
-        print(f"\n=== µSmith-Ascend Scenario-1 Benchmark (Qwen3-30B-A3B, TP={ctx.world_size}, {mode}) ===")
+        print(f"\n=== µSmith-Ascend Scenario-1 Benchmark (Qwen3-30B-A3B, TP={ctx.world_size}, {args.quant.upper()}, {mode}) ===")
         print(f"{'Batch':>5} | {'PromptL':>7} | {'GenL':>5} | {'TTFT(ms)':>10} | {'TPOT(ms)':>10} | {'OutTok/s':>10}")
         print("-" * 64)
 
