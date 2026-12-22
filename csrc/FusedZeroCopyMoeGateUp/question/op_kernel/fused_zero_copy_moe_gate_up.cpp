@@ -6,7 +6,7 @@ using namespace AscendC;
  * Stage-2 Kernel 2A (v2): FusedZeroCopyMoeGateUp (BF16, Scenario-1 B=1..4 Specialized)
  *
  * Microarchitecture optimizations over v1:
- *   1. 4-row contiguous HBM bursts (16 KB/burst) with Ping-Pong Double Buffering (100% MTE2/V overlap)
+ *   1. 4-row contiguous HBM bursts (16 KB/burst) via official TQue<VECIN, 2> Double Buffering
  *   2. Zero V_S stalls inside the 32-row inner loop (64 V_S stalls -> 1 V_S stall per task!)
  *   3. 48-core saturation even at B=1 (8 experts * 6 N-tiles = 48 tasks), zero atomics
  */
@@ -52,22 +52,18 @@ extern "C" __global__ __aicore__ void fused_zero_copy_moe_gate_up(
     uint32_t alignN = ((tileN + 15U) / 16U) * 16U;
     uint32_t blkElems = BLK * alignH;
 
+    TQue<QuePosition::VECIN, 2> wQueue;
+    TQue<QuePosition::VECOUT, 1> outQueue;
     TBuf<TPosition::VECCALC> idxBuf, xBfBuf, xF32Buf;
-    TBuf<TPosition::VECCALC> wgBf0Buf, wgBf1Buf, wuBf0Buf, wuBf1Buf;
     TBuf<TPosition::VECCALC> wF32Buf, tmpBuf, workBuf;
-    TBuf<TPosition::VECCALC> gSlotsBuf, uSlotsBuf, gOutF32Buf, uOutF32Buf, negBuf, expBuf, actBfBuf;
+    TBuf<TPosition::VECCALC> gSlotsBuf, uSlotsBuf, gOutF32Buf, uOutF32Buf, negBuf, expBuf;
 
+    // Each TQue slot holds BLK gate rows + BLK up rows = 32 KB (double-buffered = 64 KB)
+    pipe.InitBuffer(wQueue, 2, 2U * blkElems * sizeof(bfloat16_t));
+    pipe.InitBuffer(outQueue, 1, alignN * sizeof(bfloat16_t));
     pipe.InitBuffer(idxBuf, 64);
     pipe.InitBuffer(xBfBuf, alignH * sizeof(bfloat16_t));
     pipe.InitBuffer(xF32Buf, alignH * sizeof(float));
-
-    // Ping-pong 4-row buffers (4 * 16 KB = 64 KB)
-    pipe.InitBuffer(wgBf0Buf, blkElems * sizeof(bfloat16_t));
-    pipe.InitBuffer(wgBf1Buf, blkElems * sizeof(bfloat16_t));
-    pipe.InitBuffer(wuBf0Buf, blkElems * sizeof(bfloat16_t));
-    pipe.InitBuffer(wuBf1Buf, blkElems * sizeof(bfloat16_t));
-
-    // Shared FP32 compute buffers (32 KB + 8 KB + 8 KB = 48 KB)
     pipe.InitBuffer(wF32Buf, blkElems * sizeof(float));
     pipe.InitBuffer(tmpBuf, alignH * sizeof(float));
     pipe.InitBuffer(workBuf, alignH * sizeof(float));
@@ -79,13 +75,10 @@ extern "C" __global__ __aicore__ void fused_zero_copy_moe_gate_up(
     pipe.InitBuffer(uOutF32Buf, alignN * sizeof(float));
     pipe.InitBuffer(negBuf, alignN * sizeof(float));
     pipe.InitBuffer(expBuf, alignN * sizeof(float));
-    pipe.InitBuffer(actBfBuf, alignN * sizeof(bfloat16_t));
 
     LocalTensor<int64_t> idxUb = idxBuf.Get<int64_t>();
     LocalTensor<bfloat16_t> xBf = xBfBuf.Get<bfloat16_t>();
     LocalTensor<float> xF32 = xF32Buf.Get<float>();
-    LocalTensor<bfloat16_t> wgBf[2] = {wgBf0Buf.Get<bfloat16_t>(), wgBf1Buf.Get<bfloat16_t>()};
-    LocalTensor<bfloat16_t> wuBf[2] = {wuBf0Buf.Get<bfloat16_t>(), wuBf1Buf.Get<bfloat16_t>()};
     LocalTensor<float> wF32 = wF32Buf.Get<float>();
     LocalTensor<float> tmpF32 = tmpBuf.Get<float>();
     LocalTensor<float> workF32 = workBuf.Get<float>();
@@ -96,21 +89,12 @@ extern "C" __global__ __aicore__ void fused_zero_copy_moe_gate_up(
     LocalTensor<float> uOutF32 = uOutF32Buf.Get<float>();
     LocalTensor<float> negF32 = negBuf.Get<float>();
     LocalTensor<float> expF32 = expBuf.Get<float>();
-    LocalTensor<bfloat16_t> actBf = actBfBuf.Get<bfloat16_t>();
 
     event_t evMte2S = static_cast<event_t>(pipe.FetchEventID(HardEvent::MTE2_S));
     event_t evSMte2 = static_cast<event_t>(pipe.FetchEventID(HardEvent::S_MTE2));
-    event_t evMte2V0 = static_cast<event_t>(pipe.FetchEventID(HardEvent::MTE2_V));
-    event_t evMte2V1 = static_cast<event_t>(pipe.FetchEventID(HardEvent::MTE2_V));
-    event_t evVMte2_0 = static_cast<event_t>(pipe.FetchEventID(HardEvent::V_MTE2));
-    event_t evVMte2_1 = static_cast<event_t>(pipe.FetchEventID(HardEvent::V_MTE2));
-    event_t evVMte3 = static_cast<event_t>(pipe.FetchEventID(HardEvent::V_MTE3));
-    event_t evMte3V = static_cast<event_t>(pipe.FetchEventID(HardEvent::MTE3_V));
+    event_t evMte2V = static_cast<event_t>(pipe.FetchEventID(HardEvent::MTE2_V));
     event_t evVS = static_cast<event_t>(pipe.FetchEventID(HardEvent::V_S));
     event_t evSV = static_cast<event_t>(pipe.FetchEventID(HardEvent::S_V));
-
-    event_t evMte2V[2] = {evMte2V0, evMte2V1};
-    event_t evVMte2[2] = {evVMte2_0, evVMte2_1};
 
     uint32_t cachedB = 0xFFFFFFFFU;
 
@@ -128,8 +112,8 @@ extern "C" __global__ __aicore__ void fused_zero_copy_moe_gate_up(
         // 1. Load x[b, 0:H] once whenever batch index changes
         if (b != cachedB) {
             DataCopy(xBf, xGm[static_cast<uint64_t>(b) * H], H);
-            SetFlag<HardEvent::MTE2_V>(evMte2V[0]);
-            WaitFlag<HardEvent::MTE2_V>(evMte2V[0]);
+            SetFlag<HardEvent::MTE2_V>(evMte2V);
+            WaitFlag<HardEvent::MTE2_V>(evMte2V);
             Cast(xF32, xBf, RoundMode::CAST_NONE, H);
             PipeBarrier<PIPE_V>();
             cachedB = b;
@@ -148,43 +132,39 @@ extern "C" __global__ __aicore__ void fused_zero_copy_moe_gate_up(
         uint64_t expBase = static_cast<uint64_t>(expId) * 2U * I * H;
         uint32_t numBlks = (curN + BLK - 1U) / BLK;
 
-        // 3. Ping-pong double-buffered 4-row HBM bursts overlapped with Vector dot products!
-        // Prefetch block 0 into slot 0
+        // 3. Deadlock-free TQue<VECIN, 2> double-buffered 4-row HBM bursts!
         {
             uint32_t rows0 = curN < BLK ? curN : BLK;
-            DataCopy(wgBf[0], wGm[expBase + static_cast<uint64_t>(nBase) * H], rows0 * H);
-            DataCopy(wuBf[0], wGm[expBase + static_cast<uint64_t>(I + nBase) * H], rows0 * H);
-            SetFlag<HardEvent::MTE2_V>(evMte2V[0]);
+            LocalTensor<bfloat16_t> wIn0 = wQueue.AllocTensor<bfloat16_t>();
+            DataCopy(wIn0, wGm[expBase + static_cast<uint64_t>(nBase) * H], rows0 * H);
+            DataCopy(wIn0[blkElems], wGm[expBase + static_cast<uint64_t>(I + nBase) * H], rows0 * H);
+            wQueue.EnQue(wIn0);
         }
 
         for (uint32_t blkIdx = 0; blkIdx < numBlks; ++blkIdx) {
-            uint32_t curSlot = blkIdx & 1U;
-            uint32_t nxtSlot = curSlot ^ 1U;
             uint32_t rowStart = blkIdx * BLK;
             uint32_t rows = curN - rowStart;
             if (rows > BLK) {
                 rows = BLK;
             }
 
-            // Issue async prefetch for next block BEFORE waiting/computing current block!
+            // Issue async prefetch for next block into 2nd TQue slot
             if (blkIdx + 1U < numBlks) {
-                if (blkIdx >= 1U) {
-                    WaitFlag<HardEvent::V_MTE2>(evVMte2[nxtSlot]);
-                }
                 uint32_t nxtStart = (blkIdx + 1U) * BLK;
                 uint32_t nxtRows = curN - nxtStart;
                 if (nxtRows > BLK) {
                     nxtRows = BLK;
                 }
-                DataCopy(wgBf[nxtSlot], wGm[expBase + static_cast<uint64_t>(nBase + nxtStart) * H], nxtRows * H);
-                DataCopy(wuBf[nxtSlot], wGm[expBase + static_cast<uint64_t>(I + nBase + nxtStart) * H], nxtRows * H);
-                SetFlag<HardEvent::MTE2_V>(evMte2V[nxtSlot]);
+                LocalTensor<bfloat16_t> wNxt = wQueue.AllocTensor<bfloat16_t>();
+                DataCopy(wNxt, wGm[expBase + static_cast<uint64_t>(nBase + nxtStart) * H], nxtRows * H);
+                DataCopy(wNxt[blkElems], wGm[expBase + static_cast<uint64_t>(I + nBase + nxtStart) * H], nxtRows * H);
+                wQueue.EnQue(wNxt);
             }
 
-            WaitFlag<HardEvent::MTE2_V>(evMte2V[curSlot]);
+            LocalTensor<bfloat16_t> wCur = wQueue.DeQue<bfloat16_t>();
 
             // Gate rows: bulk Cast -> per-row Mul + ReduceSum into 32B-aligned gSlots (ZERO V_S!)
-            Cast(wF32, wgBf[curSlot], RoundMode::CAST_NONE, rows * H);
+            Cast(wF32, wCur, RoundMode::CAST_NONE, rows * H);
             PipeBarrier<PIPE_V>();
             for (uint32_t r = 0; r < rows; ++r) {
                 Mul(tmpF32, wF32[r * H], xF32, H);
@@ -194,8 +174,8 @@ extern "C" __global__ __aicore__ void fused_zero_copy_moe_gate_up(
             }
 
             // Up rows: bulk Cast -> per-row Mul + ReduceSum into 32B-aligned uSlots (ZERO V_S!)
-            Cast(wF32, wuBf[curSlot], RoundMode::CAST_NONE, rows * H);
-            SetFlag<HardEvent::V_MTE2>(evVMte2[curSlot]);
+            Cast(wF32, wCur[blkElems], RoundMode::CAST_NONE, rows * H);
+            wQueue.FreeTensor(wCur);
             PipeBarrier<PIPE_V>();
             for (uint32_t r = 0; r < rows; ++r) {
                 Mul(tmpF32, wF32[r * H], xF32, H);
@@ -203,13 +183,6 @@ extern "C" __global__ __aicore__ void fused_zero_copy_moe_gate_up(
                 ReduceSum(uSlots[(rowStart + r) * 8U], tmpF32, workF32, H);
                 PipeBarrier<PIPE_V>();
             }
-        }
-        // Drain both ping-pong V_MTE2 flags cleanly before next task (exact 1:1 Set/Wait balance)
-        if (numBlks >= 1U) {
-            WaitFlag<HardEvent::V_MTE2>(evVMte2[(numBlks - 1U) & 1U]);
-        }
-        if (numBlks >= 2U) {
-            WaitFlag<HardEvent::V_MTE2>(evVMte2[(numBlks - 2U) & 1U]);
         }
 
         // 4. Single V_S gather of 32 scalars -> vectorized SwiGLU -> burst store 64B!
@@ -233,13 +206,12 @@ extern "C" __global__ __aicore__ void fused_zero_copy_moe_gate_up(
         Mul(gOutF32, negF32, uOutF32, alignN);
         PipeBarrier<PIPE_V>();
 
+        LocalTensor<bfloat16_t> actBf = outQueue.AllocTensor<bfloat16_t>();
         Cast(actBf, gOutF32, RoundMode::CAST_ROUND, alignN);
-        SetFlag<HardEvent::V_MTE3>(evVMte3);
-        WaitFlag<HardEvent::V_MTE3>(evVMte3);
-
+        outQueue.EnQue(actBf);
+        LocalTensor<bfloat16_t> actReady = outQueue.DeQue<bfloat16_t>();
         uint64_t outOff = (static_cast<uint64_t>(b) * K + slot) * I + nBase;
-        DataCopy(actGm[outOff], actBf, curN);
-        SetFlag<HardEvent::MTE3_V>(evMte3V);
-        WaitFlag<HardEvent::MTE3_V>(evMte3V);
+        DataCopy(actGm[outOff], actReady, curN);
+        outQueue.FreeTensor(actReady);
     }
 }
