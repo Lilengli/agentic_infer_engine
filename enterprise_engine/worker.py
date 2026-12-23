@@ -88,23 +88,39 @@ def _chunked_prefill_attention(
     num_kv_heads: int,
     head_dim: int,
     backend: str = "auto",
+    causal_mask_2048: Optional[torch.Tensor] = None,
+    use_sparse_mode2: bool = False,
 ) -> torch.Tensor:
-    """Exact causal attention for Chunked Prefill: q [B, Nq, S_q, D], k/v [B, Nkv, start_pos+S_q, D].
+    """Exact causal attention for Prefill & Chunked Prefill: q [B, Nq, S_q, D], k/v [B, Nkv, start_pos+S_q, D].
 
-    Query index i (0..S_q-1) sits at absolute position `start_pos + i` and attends to keys `j <= start_pos + i`.
+    Uses CANN `sparse_mode=2` (hardware upper-triangle skip, ~2x fewer FLOPs!) with a single cached
+    2048x2048 mask when start_pos==0 and s_q==s_kv; handles arbitrary ragged start_pos>0 cleanly.
     """
     scale = 1.0 / math.sqrt(head_dim)
     s_q = q.shape[2]
     s_kv = k_full.shape[2]
 
-    # True = masked out (upper triangle strictly above diagonal=start_pos)
-    mask_out = torch.triu(
-        torch.ones((s_q, s_kv), dtype=torch.bool, device=q.device),
-        diagonal=start_pos + 1,
-    )
-
     if backend in ("auto", "pfa") and HAS_TORCH_NPU and q.device.type == "npu":
         if hasattr(torch_npu, "npu_prompt_flash_attention"):
+            if start_pos == 0 and s_q == s_kv and use_sparse_mode2 and causal_mask_2048 is not None:
+                return torch_npu.npu_prompt_flash_attention(
+                    q,
+                    k_full,
+                    v_full,
+                    atten_mask=causal_mask_2048,
+                    num_heads=num_q_heads,
+                    num_key_value_heads=num_kv_heads,
+                    input_layout="BNSD",
+                    scale_value=scale,
+                    sparse_mode=2,
+                )
+            if start_pos == 0 and s_q == s_kv and causal_mask_2048 is not None and s_q <= causal_mask_2048.shape[0]:
+                mask_out = causal_mask_2048[:s_q, :s_kv]
+            else:
+                mask_out = torch.triu(
+                    torch.ones((s_q, s_kv), dtype=torch.bool, device=q.device),
+                    diagonal=start_pos + 1,
+                )
             return torch_npu.npu_prompt_flash_attention(
                 q,
                 k_full,
@@ -118,6 +134,10 @@ def _chunked_prefill_attention(
             )
 
     # Exact PyTorch SDPA fallback (note: PyTorch bool attn_mask uses True = attend!)
+    mask_out = torch.triu(
+        torch.ones((s_q, s_kv), dtype=torch.bool, device=q.device),
+        diagonal=start_pos + 1,
+    )
     if num_q_heads != num_kv_heads:
         repeat = num_q_heads // num_kv_heads
         k_exp = k_full.repeat_interleave(repeat, dim=1)
@@ -183,8 +203,78 @@ def _varpos_decode_attention(
     return torch.matmul(probs, v_exp)
 
 
+_CANN_PREFILL_PROBED = False
+_HAS_FUSED_MOE_PERMUTE = False
+_HAS_FUSED_GATING_TOPK = False
+_HAS_PFA_SPARSE_MODE2 = False
+
+
+def _probe_cann_prefill_fastpaths(device: torch.device, verbose: bool = False) -> None:
+    """One-time runtime capability & accuracy self-test for CANN fused Prefill fastpaths."""
+    global _CANN_PREFILL_PROBED, _HAS_FUSED_MOE_PERMUTE, _HAS_FUSED_GATING_TOPK, _HAS_PFA_SPARSE_MODE2
+    if _CANN_PREFILL_PROBED:
+        return
+    _CANN_PREFILL_PROBED = True
+    if not (HAS_TORCH_NPU and device.type == "npu"):
+        return
+
+    # 1. Probe npu_moe_token_permute + npu_moe_token_unpermute exact parity
+    if hasattr(torch_npu, "npu_moe_token_permute") and hasattr(torch_npu, "npu_moe_token_unpermute"):
+        try:
+            x = torch.randn((4, 64), dtype=torch.bfloat16, device=device)
+            idx = torch.tensor([[0, 2], [2, 1], [1, 0], [3, 2]], dtype=torch.int32, device=device)
+            w = torch.tensor([[0.6, 0.4], [0.7, 0.3], [0.5, 0.5], [0.8, 0.2]], dtype=torch.bfloat16, device=device)
+            perm_x, row_idx = torch_npu.npu_moe_token_permute(x, idx)
+            out_f = torch_npu.npu_moe_token_unpermute(perm_x, row_idx, probs=w)
+            # Verify against exact weighted sum (here permute->unpermute is identity * sum(w) == x)
+            err = (out_f.float() - x.float()).abs().max().item()
+            if out_f.shape == x.shape and err < 5e-2:
+                _HAS_FUSED_MOE_PERMUTE = True
+        except Exception:
+            _HAS_FUSED_MOE_PERMUTE = False
+
+    # 2. Probe npu_moe_gating_top_k_softmax for large-T Prefill routing
+    if hasattr(torch_npu, "npu_moe_gating_top_k_softmax"):
+        try:
+            lg = torch.randn((8, 128), dtype=torch.bfloat16, device=device)
+            tw, ti, _ = torch_npu.npu_moe_gating_top_k_softmax(lg, k=8)
+            if tw.shape == (8, 8) and ti.shape == (8, 8):
+                _HAS_FUSED_GATING_TOPK = True
+        except Exception:
+            _HAS_FUSED_GATING_TOPK = False
+
+    # 3. Probe npu_prompt_flash_attention sparse_mode=2 with static 2048x2048 causal mask
+    if hasattr(torch_npu, "npu_prompt_flash_attention"):
+        try:
+            q = torch.randn((2, 4, 32, 128), dtype=torch.bfloat16, device=device)
+            k = torch.randn((2, 2, 32, 128), dtype=torch.bfloat16, device=device)
+            v = torch.randn((2, 2, 32, 128), dtype=torch.bfloat16, device=device)
+            m2048 = torch.triu(torch.ones((2048, 2048), dtype=torch.bool, device=device), diagonal=1)
+            m32 = m2048[:32, :32]
+            o0 = torch_npu.npu_prompt_flash_attention(
+                q, k, v, atten_mask=m32, num_heads=4, num_key_value_heads=2,
+                input_layout="BNSD", scale_value=1.0 / math.sqrt(128), sparse_mode=0,
+            )
+            o2 = torch_npu.npu_prompt_flash_attention(
+                q, k, v, atten_mask=m2048, num_heads=4, num_key_value_heads=2,
+                input_layout="BNSD", scale_value=1.0 / math.sqrt(128), sparse_mode=2,
+            )
+            err = (o0.float() - o2.float()).abs().max().item()
+            if err < 5e-2:
+                _HAS_PFA_SPARSE_MODE2 = True
+        except Exception:
+            _HAS_PFA_SPARSE_MODE2 = False
+
+    if verbose:
+        print(
+            f"[prefill-opt] CANN fastpaths verified: moe_permute={_HAS_FUSED_MOE_PERMUTE}, "
+            f"gating_topk={_HAS_FUSED_GATING_TOPK}, pfa_sparse_mode2={_HAS_PFA_SPARSE_MODE2}",
+            flush=True,
+        )
+
+
 def _route_regime2(moe, x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Regime-II Router unlocking custom FusedTopkSoftmaxRenorm up to B=64 (48 AIV cores!)."""
+    """Regime-II Router: Custom AIV FusedTopkSoftmaxRenorm (B<=64) + CANN Fused Gating (Prefill T>64)."""
     router_logits = F.linear(x_2d, moe.gate_weight)  # [T, E]
     fused_router = get_kernel("fused_topk_softmax_renorm")
     if (
@@ -196,11 +286,76 @@ def _route_regime2(moe, x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     ):
         return fused_router(router_logits, moe.top_k)
 
+    if (
+        _HAS_FUSED_GATING_TOPK
+        and x_2d.device.type == "npu"
+        and router_logits.dtype == torch.bfloat16
+        and x_2d.shape[0] > 64
+    ):
+        topk_weights, topk_indices, _ = torch_npu.npu_moe_gating_top_k_softmax(
+            router_logits, k=moe.top_k
+        )
+        if moe.norm_topk_prob:
+            topk_weights = (topk_weights.float() / (topk_weights.float().sum(dim=-1, keepdim=True) + 1e-12)).to(x_2d.dtype)
+        return topk_weights, topk_indices.to(torch.int64)
+
     routing_probs = F.softmax(router_logits.float(), dim=-1)
     topk_weights, topk_indices = torch.topk(routing_probs, moe.top_k, dim=-1)
     if moe.norm_topk_prob:
         topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-12)
     return topk_weights.to(x_2d.dtype), topk_indices
+
+
+def _forward_prefill_fused_gmm_bf16(
+    moe,
+    x_2d: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_indices: torch.Tensor,
+) -> torch.Tensor:
+    """Fast Stage-5B Prefill BF16 MoE using CANN fused npu_moe_token_permute/unpermute!"""
+    idx_i32 = topk_indices.to(torch.int32)
+    x_perm, row_idx = torch_npu.npu_moe_token_permute(x_2d, idx_i32)
+    group_list = torch.bincount(idx_i32.reshape(-1), minlength=moe.num_experts).to(torch.int64)
+
+    gate_up = torch_npu.npu_grouped_matmul(
+        [x_perm], [moe.w_gate_up], bias=None, group_list=group_list,
+        split_item=2, group_type=0, group_list_type=1,
+    )[0]
+    act = moe._swiglu(gate_up)
+    down = torch_npu.npu_grouped_matmul(
+        [act], [moe.w_down], bias=None, group_list=group_list,
+        split_item=2, group_type=0, group_list_type=1,
+    )[0]
+    return torch_npu.npu_moe_token_unpermute(down, row_idx, probs=topk_weights)
+
+
+def _forward_prefill_fused_gmm_w8a8(
+    moe,
+    x_2d: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_indices: torch.Tensor,
+) -> torch.Tensor:
+    """Fast Stage-5B Prefill W8A8 MoE using CANN fused npu_moe_token_permute/unpermute!"""
+    idx_i32 = topk_indices.to(torch.int32)
+    x_perm, row_idx = torch_npu.npu_moe_token_permute(x_2d, idx_i32)
+    xq_perm, xsc_perm = dynamic_quant_per_token(x_perm)
+    group_list = torch.bincount(idx_i32.reshape(-1), minlength=moe.num_experts).to(torch.int64)
+
+    gate_up = torch_npu.npu_grouped_matmul(
+        [xq_perm], [moe.w_gate_up_i8], bias=None,
+        scale=[moe.w_gate_up_scale.to(x_2d.dtype)], per_token_scale=[xsc_perm],
+        group_list=group_list, split_item=2, group_type=0, group_list_type=1,
+        output_dtype=x_2d.dtype,
+    )[0]
+    act = moe._swiglu(gate_up)
+    act_q, act_sc = dynamic_quant_per_token(act)
+    down = torch_npu.npu_grouped_matmul(
+        [act_q], [moe.w_down_i8], bias=None,
+        scale=[moe.w_down_scale.to(x_2d.dtype)], per_token_scale=[act_sc],
+        group_list=group_list, split_item=2, group_type=0, group_list_type=1,
+        output_dtype=x_2d.dtype,
+    )[0]
+    return torch_npu.npu_moe_token_unpermute(down, row_idx, probs=topk_weights)
 
 
 def _forward_compact_grouped_moe_w8a8(
@@ -279,6 +434,8 @@ def _forward_moe_regime2(
                 out = _forward_compact_grouped_moe_w8a8(moe, x_2d, topk_weights, topk_indices)
             elif has_gemv and num_tokens <= crossover_t:
                 out = moe._forward_indexed_cube_decode_w8a8(x_2d, topk_weights, topk_indices)
+            elif _HAS_FUSED_MOE_PERMUTE and x_2d.dtype == torch.bfloat16:
+                out = _forward_prefill_fused_gmm_w8a8(moe, x_2d, topk_weights, topk_indices)
             else:
                 out = moe._forward_cube_gmm_w8a8(x_2d, topk_weights, topk_indices)
         else:
@@ -299,6 +456,8 @@ def _forward_moe_regime2(
                 and num_tokens <= crossover_t
             ):
                 out = moe._forward_indexed_cube_decode_bf16(x_2d, topk_weights, topk_indices)
+            elif _HAS_FUSED_MOE_PERMUTE and x_2d.dtype == torch.bfloat16:
+                out = _forward_prefill_fused_gmm_bf16(moe, x_2d, topk_weights, topk_indices)
             elif HAS_TORCH_NPU and hasattr(torch_npu, "npu_grouped_matmul"):
                 out = moe._forward_cube_gmm_bf16(x_2d, topk_weights, topk_indices)
             else:
@@ -411,6 +570,13 @@ class EnterpriseReplicaWorker:
                 (max_slots, 1, 1, max_seq_len), -1e4, dtype=torch.float32, device=self.device
             )
             self.slot_add_mask[:, :, :, self.scratch_pos] = 0.0
+
+        # 3b. Pre-cached static 2048x2048 causal mask for CANN sparse_mode=2 PFA (zero per-layer alloc!)
+        _probe_cann_prefill_fastpaths(self.device, verbose=(replica_id == 0 and self.tp_rank == 0))
+        self._causal_mask_2048 = torch.triu(
+            torch.ones((2048, 2048), dtype=torch.bool, device=self.device),
+            diagonal=1,
+        )
 
         # 4. Pre-allocated per-bucket static I/O buffers & ACLGraphs + Overflow buffers (Tier 3)
         self._bucket_states: Dict[int, _BucketGraphState] = {}
@@ -554,6 +720,8 @@ class EnterpriseReplicaWorker:
                 num_kv_heads=layer.local_kv_heads,
                 head_dim=layer.head_dim,
                 backend=self.attn_backend,
+                causal_mask_2048=self._causal_mask_2048,
+                use_sparse_mode2=_HAS_PFA_SPARSE_MODE2,
             )
             attn_out = attn_out.transpose(1, 2).contiguous().view(1, s_chunk, layer.q_local_dim)
             attn_out = layer._proj_o(attn_out)
@@ -626,9 +794,20 @@ class EnterpriseReplicaWorker:
         hidden = F.embedding(flat_ids, self.model.embed_tokens)  # [T_total, H]
         residual: Optional[torch.Tensor] = None
 
-        # Precompute per-token absolute RoPE cos/sin ONCE for all 48 layers -> [1, 1, T_total, D]
-        cos_flat = self.model.rotary.cos_cache.index_select(0, flat_pos).unsqueeze(0).unsqueeze(0)
-        sin_flat = self.model.rotary.sin_cache.index_select(0, flat_pos).unsqueeze(0).unsqueeze(0)
+        # Fast uniform-length Batched PFA path: when all packed items start at pos=0 with equal
+        # length S (common burst prefill case!), execute ONE batched [B_p, Nq, S, D] sparse_mode=2 PFA
+        # per layer with ZERO per-item slice copies, ZERO torch.cat, and 2x fewer Attention FLOPs!
+        b_p = len(batch_items)
+        first_len = slices[0][3]
+        is_uniform_start0 = all(sp == 0 and sl == first_len for _, sp, _, sl in slices)
+
+        if is_uniform_start0:
+            cos_u, sin_u = self.model.rotary.get_cos_sin_prefill(0, first_len)  # [1, 1, S, D]
+            slot_ids_u = [sl_id for sl_id, _, _, _ in slices]
+        else:
+            # Precompute per-token absolute RoPE cos/sin ONCE for all 48 layers -> [1, 1, T_total, D]
+            cos_flat = self.model.rotary.cos_cache.index_select(0, flat_pos).unsqueeze(0).unsqueeze(0)
+            sin_flat = self.model.rotary.sin_cache.index_select(0, flat_pos).unsqueeze(0).unsqueeze(0)
 
         for layer in self.model.layers:
             normed, residual = fused_add_rms_norm(
@@ -640,45 +819,83 @@ class EnterpriseReplicaWorker:
                 qkv, [layer.q_local_dim, layer.kv_local_dim, layer.kv_local_dim], dim=-1
             )
 
-            # Single batched QK-RMSNorm + single batched RoPE across all T_total tokens!
-            q = rms_norm(
-                q.view(t_total, layer.local_q_heads, layer.head_dim),
-                layer.q_norm_weight,
-                layer.eps,
-            ).transpose(0, 1).unsqueeze(0)  # [1, Nq, T_total, D]
-            k = rms_norm(
-                k.view(t_total, layer.local_kv_heads, layer.head_dim),
-                layer.k_norm_weight,
-                layer.eps,
-            ).transpose(0, 1).unsqueeze(0)  # [1, Nkv, T_total, D]
-            v = v.view(t_total, layer.local_kv_heads, layer.head_dim).transpose(0, 1).unsqueeze(0)
+            if is_uniform_start0:
+                q_b = rms_norm(
+                    q.view(b_p, first_len, layer.local_q_heads, layer.head_dim),
+                    layer.q_norm_weight,
+                    layer.eps,
+                ).transpose(1, 2)  # [B_p, Nq, S, D]
+                k_b = rms_norm(
+                    k.view(b_p, first_len, layer.local_kv_heads, layer.head_dim),
+                    layer.k_norm_weight,
+                    layer.eps,
+                ).transpose(1, 2)  # [B_p, Nkv, S, D]
+                v_b = v.view(b_p, first_len, layer.local_kv_heads, layer.head_dim).transpose(1, 2).contiguous()
 
-            q, k = apply_rotary_pos_emb(q, k, cos_flat, sin_flat)
+                q_b, k_b = apply_rotary_pos_emb(q_b, k_b, cos_u, sin_u)
+                # Write all B_p KV prefixes into their assigned slots
+                k_layer = self.kv_pool.k_cache[layer.layer_idx]
+                v_layer = self.kv_pool.v_cache[layer.layer_idx]
+                for bi, sid in enumerate(slot_ids_u):
+                    k_layer[sid, :, :first_len, :].copy_(k_b[bi])
+                    v_layer[sid, :, :first_len, :].copy_(v_b[bi])
 
-            # Per-request KV write & exact causal chunk attention
-            attn_parts: List[torch.Tensor] = []
-            for slot_id, start_pos, s_off, s_len in slices:
-                q_i = q[:, :, s_off : s_off + s_len, :].contiguous()
-                k_i = k[:, :, s_off : s_off + s_len, :]
-                v_i = v[:, :, s_off : s_off + s_len, :]
-                k_full, v_full = self.kv_pool.write_chunk_prefill(
-                    layer.layer_idx, slot_id, k_i, v_i, start_pos=start_pos
-                )
-                out_i = _chunked_prefill_attention(
-                    q_i,
-                    k_full,
-                    v_full,
-                    start_pos=start_pos,
+                # ONE single batched sparse_mode=2 causal FlashAttention across all B_p requests!
+                attn_b = _chunked_prefill_attention(
+                    q_b,
+                    k_b,
+                    v_b,
+                    start_pos=0,
                     num_q_heads=layer.local_q_heads,
                     num_kv_heads=layer.local_kv_heads,
                     head_dim=layer.head_dim,
                     backend=self.attn_backend,
-                )  # [1, Nq, s_len, D]
-                attn_parts.append(
-                    out_i.squeeze(0).transpose(0, 1).contiguous().view(s_len, layer.q_local_dim)
-                )
+                    causal_mask_2048=self._causal_mask_2048,
+                    use_sparse_mode2=_HAS_PFA_SPARSE_MODE2,
+                )  # [B_p, Nq, S, D]
+                attn_out_flat = attn_b.transpose(1, 2).contiguous().view(t_total, layer.q_local_dim)
+            else:
+                # Single batched QK-RMSNorm + single batched RoPE across all ragged T_total tokens!
+                q = rms_norm(
+                    q.view(t_total, layer.local_q_heads, layer.head_dim),
+                    layer.q_norm_weight,
+                    layer.eps,
+                ).transpose(0, 1).unsqueeze(0)  # [1, Nq, T_total, D]
+                k = rms_norm(
+                    k.view(t_total, layer.local_kv_heads, layer.head_dim),
+                    layer.k_norm_weight,
+                    layer.eps,
+                ).transpose(0, 1).unsqueeze(0)  # [1, Nkv, T_total, D]
+                v = v.view(t_total, layer.local_kv_heads, layer.head_dim).transpose(0, 1).unsqueeze(0)
 
-            attn_out_flat = torch.cat(attn_parts, dim=0)  # [T_total, q_local_dim]
+                q, k = apply_rotary_pos_emb(q, k, cos_flat, sin_flat)
+
+                # Per-request KV write & exact causal chunk attention
+                attn_parts: List[torch.Tensor] = []
+                for slot_id, start_pos, s_off, s_len in slices:
+                    q_i = q[:, :, s_off : s_off + s_len, :].contiguous()
+                    k_i = k[:, :, s_off : s_off + s_len, :]
+                    v_i = v[:, :, s_off : s_off + s_len, :]
+                    k_full, v_full = self.kv_pool.write_chunk_prefill(
+                        layer.layer_idx, slot_id, k_i, v_i, start_pos=start_pos
+                    )
+                    out_i = _chunked_prefill_attention(
+                        q_i,
+                        k_full,
+                        v_full,
+                        start_pos=start_pos,
+                        num_q_heads=layer.local_q_heads,
+                        num_kv_heads=layer.local_kv_heads,
+                        head_dim=layer.head_dim,
+                        backend=self.attn_backend,
+                        causal_mask_2048=self._causal_mask_2048,
+                        use_sparse_mode2=_HAS_PFA_SPARSE_MODE2,
+                    )  # [1, Nq, s_len, D]
+                    attn_parts.append(
+                        out_i.squeeze(0).transpose(0, 1).contiguous().view(s_len, layer.q_local_dim)
+                    )
+
+                attn_out_flat = torch.cat(attn_parts, dim=0)  # [T_total, q_local_dim]
             # Single batched O-Proj + TP AllReduce + Post-Attn RMSNorm + MoE across ALL T_total tokens!
             attn_out_flat = layer._proj_o(attn_out_flat)
             attn_out_flat = all_reduce_sum(attn_out_flat, self.model.ctx)

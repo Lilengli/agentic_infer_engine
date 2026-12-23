@@ -189,7 +189,21 @@ def test_ragged_batched_chunked_prefill_parity() -> None:
     d2 = (lg_step2[0] - ref_logits[2][0]).abs().max().item()
     max_d = max(d0, d1, d2)
     assert max_d < 1e-4, f"Ragged batched prefill logit diff too large: {d0}, {d1}, {d2}"
-    print(f"[PASS] test_ragged_batched_chunked_prefill_parity: max_logit_diff={max_d:.2e}")
+
+    # Also explicitly test uniform start_pos==0 equal-length Batched PFA fastpath!
+    w_bat.reset_state()
+    p_u0 = [11, 22, 33, 44, 55, 66, 77]
+    p_u1 = [77, 66, 55, 44, 33, 22, 11]
+    lg_u_ref0 = w_ref.forward_chunk_prefill(torch.tensor([p_u0], dtype=torch.long), 0, 0, True, True)
+    lg_u_ref1 = w_ref.forward_chunk_prefill(torch.tensor([p_u1], dtype=torch.long), 1, 0, True, True)
+    lg_u_bat = w_bat.forward_batched_chunk_prefill([(0, 0, p_u0, True), (1, 0, p_u1, True)], return_logits=True)
+    assert lg_u_bat is not None and lg_u_bat.shape[0] == 2
+    du = max(
+        (lg_u_bat[0] - lg_u_ref0[0]).abs().max().item(),
+        (lg_u_bat[1] - lg_u_ref1[0]).abs().max().item(),
+    )
+    assert du < 1e-4, f"Uniform batched prefill logit diff too large: {du}"
+    print(f"[PASS] test_ragged_batched_chunked_prefill_parity: ragged_diff={max_d:.2e}, uniform_diff={du:.2e}")
 
 
 def test_heterogeneous_continuous_batching_parity() -> None:

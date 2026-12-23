@@ -39,6 +39,6 @@ python3 enterprise_engine/bench_enterprise_4card.py \
   --max-graph-batch "${MAX_GRAPH_BATCH:-40}" \
   --max-seq-len "${MAX_SEQ_LEN:-1536}" \
   --chunk-size "${CHUNK_SIZE:-1024}" \
-  --prefill-token-budget "${PREFILL_TOKEN_BUDGET:-8192}" \
+  --prefill-token-budget "${PREFILL_TOKEN_BUDGET:-4096}" \
   --buckets ${BUCKETS:-1 8 16 24 32 34 40} \
   --moe-crossover-t "${MOE_CROSSOVER_T:-16}"
