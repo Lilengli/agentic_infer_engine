@@ -1,8 +1,10 @@
-# Regime-II Enterprise 4-Card Serving Engine (`DP=4 × TP=1`, Hybrid W8A8-MoE)
+# Regime-II Enterprise 4-Card Serving Engine (`DP=4 × TP=1` W8A8 & `DP=2 × TP=2` Lossless BF16)
 
-Standalone multi-concurrency serving engine for **Regime II (Enterprise Private Deployment, `Conc = 16 ~ 65+`)** on **4× Ascend 910B2C** for **`Qwen3-30B-A3B`**, built cleanly alongside (without modifying) the archived Scenario-1 engine in `musmith_npu/`.
+Standalone multi-concurrency serving engine for **Regime II (Enterprise Private Deployment, `Conc = 16 ~ 65+`)** on **4× Ascend 910B2C** for **`Qwen3-30B-A3B`**, supporting both `1+3` asymmetric nodes (`DP=4 × TP=1` W8A8) and `2+2` dual-HCCS nodes (`DP=2 × TP=2` pure-HCCS Lossless BF16) without modifying the archived Scenario-1 engine in `musmith_npu/`.
 
-> 📊 **Verified 8-Point Hardware Results**: See [../BENCHMARK_REGIME2.md](../BENCHMARK_REGIME2.md) (**`2,215.95 tok/s` @ `conc=65`**, **8-point geomean `1.84×` throughput & `1.94×` faster TPOT** across `conc = 16, 19, 27, 32, 38, 53, 64, 65` vs 4-card `vllm-ascend DP=4` W8A8, and **`2.13×`** vs 4-card `vllm-ascend TP=4` @ `conc=65`).
+> 📊 **Verified Hardware Results**: See [../BENCHMARK_REGIME2.md](../BENCHMARK_REGIME2.md)
+> - **`DP=4 × TP=1` W8A8**: **`2,215.95 tok/s` @ `conc=65`**, 8-point geomean **`1.84×` tok/s / `1.94×` TPOT** across `conc = 16, 19, 27, 32, 38, 53, 64, 65` vs 4-card `vllm-ascend DP=4` (`2.13×` vs `vllm-TP4` @ `65`).
+> - **`DP=2 × TP=2` Lossless BF16**: **`1,973.40 tok/s` @ `conc=65`**, 4-point geomean **`1.65×` tok/s, `1.66×` TPOT & `1.79×` TTFT** vs Full-Opt `vllm-ascend DP=2×TP=2×EP=4` BF16 (`100%` Top-1 across all 57/57 sequences verified over 48 layers).
 
 ## Architecture Highlights
 
@@ -20,12 +22,12 @@ Standalone multi-concurrency serving engine for **Regime II (Enterprise Private 
 ## Quick Start on 4× Ascend 910B2C
 
 ```bash
-# 1. Build all 11 custom Ascend C kernels (incremental if 1..8 exist, or pass --rebuild-all)
-python3 -u scripts/build_regime2_moe_kernels.py
+# 1. Build all 14 custom Ascend C kernels (incremental if 1..11 exist, or pass --rebuild-all)
+python3 -u scripts/build_bf16_regime2_kernels.py
 
-# 2. Run 4-card DP=4 benchmark across conc = 16, 32, 64, 65 (1024 + 256)
+# 2. Run 4-card DP=4 x TP=1 Hybrid W8A8 benchmark (conc = 16, 32, 64, 65 & OOD 19, 27, 38, 53)
 bash scripts/run_enterprise_4card.sh /inspire/sj-ssd3/global_public/public_models/Qwen3-30B-A3B
 
-# 3. Run OOD irregular concurrencies (19, 27, 38, 53)
-CONCURRENCIES="19 27 38 53" bash scripts/run_enterprise_4card.sh /inspire/sj-ssd3/global_public/public_models/Qwen3-30B-A3B
+# 3. Run 4-card DP=2 x TP=2 Pure-HCCS Lossless BF16 benchmark (conc = 16, 32, 64, 65)
+bash scripts/run_enterprise_dp2_tp2_bf16.sh /inspire/sj-ssd3/global_public/public_models/Qwen3-30B-A3B
 ```
