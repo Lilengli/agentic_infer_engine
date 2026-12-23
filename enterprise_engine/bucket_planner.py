@@ -8,7 +8,7 @@ eliminating the catastrophic power-of-2 cliff (e.g. conc=64 -> 65 padding to 128
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Sequence
+from typing import Dict, List, Optional, Sequence
 
 
 def solve_optimal_buckets(
@@ -85,17 +85,57 @@ def solve_optimal_buckets(
     return buckets
 
 
+def solve_anchored_optimal_buckets(
+    batch_weights: Dict[int, float],
+    max_buckets: int = 7,
+    max_batch: int = 32,
+    anchors: Sequence[int] = (1, 4, 8),
+) -> List[int]:
+    """3-Tier Full-Range Anchored DP Bucket Planner (honors Ascend 910B <= 7 ACLGraph Stream limit).
+
+    Places mandatory low-concurrency anchors (e.g. 1, 4, 8 -> exact 0% pad for conc=4/16/32 on DP=4)
+    and solves exact Dynamic Programming for the remaining buckets covering `(max_anchor + 1) .. max_batch`
+    ending at `max_batch` (eliminating both low-load OOD waste AND the 64->65 cliff!).
+    """
+    valid_anchors = sorted(set(int(a) for a in anchors if 1 <= int(a) < max_batch))
+    if not valid_anchors:
+        return solve_optimal_buckets(batch_weights, max_buckets=max_buckets, max_batch=max_batch)
+
+    rem_buckets = max_buckets - len(valid_anchors)
+    if rem_buckets <= 1:
+        return valid_anchors[: max_buckets - 1] + [max_batch]
+
+    start_b = valid_anchors[-1] + 1
+    span = max_batch - start_b + 1
+    if span <= rem_buckets:
+        return valid_anchors + list(range(start_b, max_batch + 1))
+
+    # Build shifted weight dict over 1..span corresponding to start_b..max_batch
+    sub_weights: Dict[int, float] = {}
+    for b in range(start_b, max_batch + 1):
+        sub_weights[b - start_b + 1] = float(batch_weights.get(b, 0.0))
+
+    sub_buckets = solve_optimal_buckets(
+        sub_weights,
+        max_buckets=rem_buckets,
+        max_batch=span,
+        always_include=(),
+    )
+    upper = [sb + start_b - 1 for sb in sub_buckets]
+    return valid_anchors + upper
+
+
 def make_enterprise_concurrency_profile(
     target_mean_local_b: float = 16.0,
-    max_local_b: int = 24,
+    max_local_b: int = 32,
     std: float = 5.0,
 ) -> Dict[int, float]:
     """Build a realistic enterprise concurrency distribution for a DP replica.
 
     Mixes:
-      - 65% main operating band centered around `target_mean_local_b` (e.g. conc=48..72 -> local B=12..18)
+      - 65% main operating band centered around `target_mean_local_b` (e.g. conc=48..80 -> local B=12..20)
       - 25% medium-load band centered around `target_mean_local_b / 2` (conc=16..36 -> local B=4..9)
-      - 10% uniform floor across 1..max_local_b for ramp-up / cool-down tails.
+      - 10% uniform floor across 1..max_local_b for ramp-up / burst tails up to max_local_b.
     """
     dist: Dict[int, float] = {}
     mid_b = max(4.0, target_mean_local_b * 0.5)
@@ -107,11 +147,12 @@ def make_enterprise_concurrency_profile(
     return dist
 
 
-def select_bucket(active_slots: int, buckets: Sequence[int]) -> int:
+def select_bucket(active_slots: int, buckets: Sequence[int]) -> Optional[int]:
+    """Return smallest static ACLGraph bucket >= active_slots, or None if overflow (triggers Eager Fallback)."""
     for bkt in buckets:
         if active_slots <= bkt:
             return bkt
-    return buckets[-1]
+    return None
 
 
 def expected_pad_ratio(batch_weights: Dict[int, float], buckets: Sequence[int]) -> float:
@@ -121,6 +162,8 @@ def expected_pad_ratio(batch_weights: Dict[int, float], buckets: Sequence[int]) 
         if b <= 0 or prob <= 0:
             continue
         bkt = select_bucket(b, buckets)
-        num_pad += prob * (bkt - b)
+        # Overflow (> buckets[-1]) runs exact-size Eager Decode -> 0 padding!
+        eff_bkt = b if bkt is None else bkt
+        num_pad += prob * (eff_bkt - b)
         num_real += prob * b
     return num_pad / max(num_real, 1e-9)

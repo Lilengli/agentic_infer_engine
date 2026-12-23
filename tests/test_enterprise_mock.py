@@ -23,7 +23,7 @@ from enterprise_engine.bucket_planner import (
     expected_pad_ratio,
     make_enterprise_concurrency_profile,
     select_bucket,
-    solve_optimal_buckets,
+    solve_anchored_optimal_buckets,
 )
 from enterprise_engine.worker import EnterpriseReplicaWorker, EnterpriseRequest
 from musmith_npu.config import Qwen3MoEConfig
@@ -78,23 +78,29 @@ def _make_tiny_w8a8_model(max_seq_len: int = 64) -> tuple[Qwen3MoEModel, Qwen3Mo
 
 
 def test_bucket_planner() -> None:
-    profile = make_enterprise_concurrency_profile(target_mean_local_b=16.0, max_local_b=24, std=4.0)
-    dp_buckets = solve_optimal_buckets(profile, max_buckets=7, max_batch=24, always_include=(1,))
+    profile = make_enterprise_concurrency_profile(target_mean_local_b=16.0, max_local_b=32, std=5.0)
+    dp_buckets = solve_anchored_optimal_buckets(
+        profile, max_buckets=7, max_batch=32, anchors=(1, 4, 8)
+    )
     pow2_buckets = [1, 2, 4, 8, 16, 32]
 
     dp_waste = expected_pad_ratio(profile, dp_buckets)
     pow2_waste = expected_pad_ratio(profile, pow2_buckets)
 
     assert len(dp_buckets) <= 7
-    assert dp_buckets[-1] == 24
-    assert dp_waste < pow2_waste * 0.4, f"Expected DP waste ({dp_waste:.3f}) << pow2 ({pow2_waste:.3f})"
+    assert dp_buckets[-1] == 32
+    assert select_bucket(4, dp_buckets) == 4
+    assert select_bucket(8, dp_buckets) == 8
+    assert select_bucket(32, dp_buckets) == 32
+    assert select_bucket(33, dp_buckets) is None  # Tier-3 Eager Overflow!
+    assert dp_waste < pow2_waste * 0.5, f"Expected DP waste ({dp_waste:.3f}) << pow2 ({pow2_waste:.3f})"
 
     # Explicitly verify conc=65 -> local B=17 does NOT pad to 32!
     bkt_17 = select_bucket(17, dp_buckets)
-    assert bkt_17 <= 20, f"B_local=17 should map tightly, got {bkt_17} from {dp_buckets}"
+    assert bkt_17 is not None and bkt_17 <= 20, f"B_local=17 should map tightly, got {bkt_17} from {dp_buckets}"
     print(
         f"[PASS] test_bucket_planner: dp_buckets={dp_buckets} (pad={dp_waste*100:.2f}% "
-        f"vs pow2={pow2_waste*100:.2f}%, B=17->bkt={bkt_17})"
+        f"vs pow2={pow2_waste*100:.2f}%, B=4->4, B=8->8, B=17->{bkt_17}, B=32->32, B=33->EagerOverflow)"
     )
 
 
@@ -183,10 +189,30 @@ def test_heterogeneous_continuous_batching_parity() -> None:
             f"Mismatch on req_id={rid}!\n  got={got_outputs[rid]}\n  ref={ref_outputs[rid]}"
         )
 
+    # 3. Verify Tier-3 Eager Overflow (max_slots=4, buckets=[1, 2] -> 4 active slots trigger overflow!)
+    ov_worker = EnterpriseReplicaWorker(
+        model,
+        cfg,
+        max_slots=4,
+        max_graph_batch=2,
+        max_seq_len=64,
+        chunk_size=4,
+        buckets=[1, 2],
+        use_aclgraph=False,
+        chunks_per_decode=2,
+    )
+    for rid, p, gen_len in test_cases:
+        ov_worker.add_request(EnterpriseRequest(req_id=rid, prompt_ids=p, max_new_tokens=gen_len))
+    ov_res = ov_worker.run_until_complete()
+    assert ov_worker.stats_overflow_steps > 0, "Expected Tier-3 overflow steps to trigger!"
+    ov_outputs = {r.req_id: r.generated_ids for r in ov_res}
+    for rid in ref_outputs:
+        assert ov_outputs[rid] == ref_outputs[rid], f"Overflow mismatch on req_id={rid}!"
+
     print(
         f"[PASS] test_heterogeneous_continuous_batching_parity: all {len(test_cases)} heterogeneous "
         f"requests matched single-request reference 100% token-for-token! "
-        f"(chunks={cb_worker.stats_prefill_chunks}, decode_steps={cb_worker.stats_decode_steps})"
+        f"(cb_steps={cb_worker.stats_decode_steps}, overflow_steps={ov_worker.stats_overflow_steps})"
     )
 
 

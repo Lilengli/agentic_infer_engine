@@ -38,7 +38,7 @@ from musmith_npu.weights import load_qwen3_moe_weights
 from .bucket_planner import (
     make_enterprise_concurrency_profile,
     select_bucket,
-    solve_optimal_buckets,
+    solve_anchored_optimal_buckets,
 )
 from .kv_slot_pool import ContinuousKVSlotPool
 
@@ -182,6 +182,26 @@ def _varpos_decode_attention(
     return torch.matmul(probs, v_exp)
 
 
+def _route_regime2(moe, x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Regime-II Router unlocking custom FusedTopkSoftmaxRenorm up to B=48 (all 48 AIV cores!)."""
+    router_logits = F.linear(x_2d, moe.gate_weight)  # [T, E]
+    fused_router = get_kernel("fused_topk_softmax_renorm")
+    if (
+        fused_router is not None
+        and moe.norm_topk_prob
+        and x_2d.device.type == "npu"
+        and router_logits.dtype == torch.bfloat16
+        and x_2d.shape[0] <= 48
+    ):
+        return fused_router(router_logits, moe.top_k)
+
+    routing_probs = F.softmax(router_logits.float(), dim=-1)
+    topk_weights, topk_indices = torch.topk(routing_probs, moe.top_k, dim=-1)
+    if moe.norm_topk_prob:
+        topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-12)
+    return topk_weights.to(x_2d.dtype), topk_indices
+
+
 def _forward_moe_regime2(
     moe,
     x: torch.Tensor,
@@ -196,7 +216,7 @@ def _forward_moe_regime2(
     orig_shape = x.shape
     x_2d = x.reshape(-1, moe.hidden_size)
     num_tokens = x_2d.shape[0]
-    topk_weights, topk_indices = moe._route(x_2d)
+    topk_weights, topk_indices = _route_regime2(moe, x_2d)
 
     if moe.is_w8a8:
         if x_2d.device.type == "npu":
@@ -246,11 +266,13 @@ class EnterpriseReplicaWorker:
         model: Qwen3MoEModel,
         cfg: Qwen3MoEConfig,
         replica_id: int = 0,
-        max_slots: int = 24,
+        max_slots: int = 48,
+        max_graph_batch: int = 32,
         max_seq_len: int = 1536,
         chunk_size: int = 512,
         buckets: Optional[Sequence[int]] = None,
         max_buckets: int = 7,
+        bucket_anchors: Sequence[int] = (1, 4, 8),
         target_mean_local_b: float = 16.0,
         moe_crossover_t: int = 12,
         use_aclgraph: bool = True,
@@ -264,10 +286,11 @@ class EnterpriseReplicaWorker:
         self.device = model.ctx.device
         self.dtype = model.dtype
         self.max_slots = max_slots
-        self.max_seq_len = max_seq_len
+        self.max_graph_batch = min(max_graph_batch, max_slots)
         # Reserve the final index (max_seq_len - 1) as an isolated dummy KV sink for inactive /
         # mid-prefill slots inside padded ACLGraph buckets so their valid [0..max_seq_len-2] KV
         # prefix is NEVER overwritten while max_seq_len stays 128-aligned for CANN FIA!
+        self.max_seq_len = max_seq_len
         self.scratch_pos = max_seq_len - 1
         self.chunk_size = chunk_size
         self.moe_crossover_t = moe_crossover_t
@@ -276,19 +299,23 @@ class EnterpriseReplicaWorker:
         self.chunks_per_decode = max(1, int(chunks_per_decode))
         self.use_aclgraph = bool(use_aclgraph and HAS_TORCH_NPU and self.device.type == "npu")
 
-        # 1. Workload-Aware DP-Solved Buckets (<= 7 static ACLGraphs for Ascend 910B Stream budget!)
+        # 1. 3-Tier Anchored DP-Optimal Buckets (<= 7 static ACLGraphs covering 1..max_graph_batch,
+        #    while active_span in (max_graph_batch..max_slots] automatically runs zero-pad Eager Overflow!)
         if buckets is not None:
             self.buckets = sorted(set(int(b) for b in buckets if 1 <= int(b) <= max_slots))
-            if not self.buckets or self.buckets[-1] < max_slots:
-                self.buckets.append(max_slots)
+            if not self.buckets:
+                self.buckets = [self.max_graph_batch]
         else:
             profile = make_enterprise_concurrency_profile(
                 target_mean_local_b=target_mean_local_b,
-                max_local_b=max_slots,
-                std=4.0,
+                max_local_b=self.max_graph_batch,
+                std=5.0,
             )
-            self.buckets = solve_optimal_buckets(
-                profile, max_buckets=max_buckets, max_batch=max_slots, always_include=(1,)
+            self.buckets = solve_anchored_optimal_buckets(
+                profile,
+                max_buckets=max_buckets,
+                max_batch=self.max_graph_batch,
+                anchors=bucket_anchors,
             )
 
         # 2. Continuous Per-Request KV Slot Pool
@@ -317,8 +344,10 @@ class EnterpriseReplicaWorker:
             )
             self.slot_add_mask[:, :, :, self.scratch_pos] = 0.0
 
-        # 4. Pre-allocated per-bucket static I/O buffers & ACLGraphs
+        # 4. Pre-allocated per-bucket static I/O buffers & ACLGraphs + Overflow buffers (Tier 3)
         self._bucket_states: Dict[int, _BucketGraphState] = {}
+        self._overflow_token_ids = torch.zeros((max_slots, 1), dtype=torch.long, device=self.device)
+        self._overflow_positions = torch.full((max_slots,), self.scratch_pos, dtype=torch.long, device=self.device)
 
         # 5. Continuous Batching Scheduler Queues
         self.waiting_queue: deque[EnterpriseRequest] = deque()
@@ -328,6 +357,7 @@ class EnterpriseReplicaWorker:
 
         # Telemetry counters
         self.stats_decode_steps = 0
+        self.stats_overflow_steps = 0
         self.stats_prefill_chunks = 0
         self.stats_total_padded_slots = 0
         self.stats_total_active_slots = 0
@@ -340,11 +370,13 @@ class EnterpriseReplicaWorker:
         device_id: int = 0,
         quant: str = "w8a8",
         dtype: torch.dtype = torch.bfloat16,
-        max_slots: int = 24,
+        max_slots: int = 48,
+        max_graph_batch: int = 32,
         max_seq_len: int = 1536,
         chunk_size: int = 512,
         buckets: Optional[Sequence[int]] = None,
         max_buckets: int = 7,
+        bucket_anchors: Sequence[int] = (1, 4, 8),
         target_mean_local_b: float = 16.0,
         moe_crossover_t: int = 12,
         use_aclgraph: bool = True,
@@ -386,10 +418,12 @@ class EnterpriseReplicaWorker:
             cfg=cfg,
             replica_id=replica_id,
             max_slots=max_slots,
+            max_graph_batch=max_graph_batch,
             max_seq_len=max_seq_len,
             chunk_size=chunk_size,
             buckets=buckets,
             max_buckets=max_buckets,
+            bucket_anchors=bucket_anchors,
             target_mean_local_b=target_mean_local_b,
             moe_crossover_t=moe_crossover_t,
             use_aclgraph=use_aclgraph,
@@ -483,16 +517,23 @@ class EnterpriseReplicaWorker:
         kv_bool_mask = self.slot_bool_mask[:b_bkt]
         kv_add_mask = self.slot_add_mask[:b_bkt] if self.slot_add_mask is not None else None
 
-        # When B_bkt == 1, we can directly leverage our Stage-2 FusedQkNormRopeKvScatter kernel!
-        fused_qk_rope_kv = get_kernel("fused_qk_norm_rope_kv_scatter")
+        # Prefer our Stage-4 Regime-II Continuous-Batching VarPos Ascend C Kernel for ALL B=1..128!
+        fused_varpos = get_kernel("fused_qk_norm_rope_kv_scatter_var_pos")
+        fused_b1 = get_kernel("fused_qk_norm_rope_kv_scatter")
+        use_fused_varpos = (
+            fused_varpos is not None
+            and hidden.device.type == "npu"
+            and hidden.dtype == torch.bfloat16
+        )
         use_fused_b1 = (
-            b_bkt == 1
-            and fused_qk_rope_kv is not None
+            (not use_fused_varpos)
+            and b_bkt == 1
+            and fused_b1 is not None
             and hidden.device.type == "npu"
             and hidden.dtype == torch.bfloat16
         )
 
-        if not use_fused_b1:
+        if not (use_fused_varpos or use_fused_b1):
             # Per-slot RoPE lookup: [B_bkt, 1, 1, D] -> broadcasts cleanly across N heads in npu_rotary_mul
             cos = self.model.rotary.cos_cache.index_select(0, positions).view(
                 b_bkt, 1, 1, self.cfg.head_dim
@@ -509,10 +550,23 @@ class EnterpriseReplicaWorker:
             )
             qkv = layer._proj_qkv(normed)  # [B_bkt, 1, q+2kv]
 
-            if use_fused_b1:
+            if use_fused_varpos:
+                k_cache = self.kv_pool.k_cache[layer.layer_idx, :b_bkt]
+                v_cache = self.kv_pool.v_cache[layer.layer_idx, :b_bkt]
+                q = fused_varpos(
+                    qkv.view(b_bkt, -1),
+                    layer.q_norm_weight,
+                    layer.k_norm_weight,
+                    self.model.rotary.cos_cache,
+                    self.model.rotary.sin_cache,
+                    positions,
+                    k_cache,
+                    v_cache,
+                )
+            elif use_fused_b1:
                 k_cache = self.kv_pool.k_cache[layer.layer_idx, :1]
                 v_cache = self.kv_pool.v_cache[layer.layer_idx, :1]
-                q = fused_qk_rope_kv(
+                q = fused_b1(
                     qkv.view(1, -1),
                     layer.q_norm_weight,
                     layer.k_norm_weight,
@@ -735,39 +789,54 @@ class EnterpriseReplicaWorker:
             return
         span = max(self.decoding_slots.keys()) + 1
         b_bkt = select_bucket(span, self.buckets)
-        state = self._get_or_init_bucket(b_bkt)
 
-        tok_list = [0] * b_bkt
-        pos_list = [self.scratch_pos] * b_bkt
+        if b_bkt is not None:
+            # Tier-2: Captured Static ACLGraph Bucket (<= 7 Streams, zero host launch tax)
+            state = self._get_or_init_bucket(b_bkt)
+            b_run = b_bkt
+            tok_buf = state.token_ids
+            pos_buf = state.positions
+            use_graph = state.graph is not None
+        else:
+            # Tier-3: Extreme Burst Overflow (span > max_graph_batch) -> Exact-Size Zero-Pad Eager Decode!
+            # Avoids EE1023 Stream exhaustion AND avoids forcing requests 33..48 to stall in waiting_queue!
+            b_run = span
+            tok_buf = self._overflow_token_ids[:b_run]
+            pos_buf = self._overflow_positions[:b_run]
+            use_graph = False
+            self.stats_overflow_steps += 1
+
+        tok_list = [0] * b_run
+        pos_list = [self.scratch_pos] * b_run
         for slot_id, req in self.decoding_slots.items():
             tok_list[slot_id] = req.generated_ids[-1]
             pos_list[slot_id] = self.kv_pool.seq_lens[slot_id]
 
-        # Tiny H2D copy (<= 24 int64s = 192 bytes)
-        state.token_ids.copy_(
-            torch.tensor(tok_list, dtype=torch.long).view(b_bkt, 1), non_blocking=False
+        # Tiny H2D copy (<= 48 int64s = 384 bytes)
+        tok_buf.copy_(
+            torch.tensor(tok_list, dtype=torch.long).view(b_run, 1), non_blocking=False
         )
-        state.positions.copy_(
+        pos_buf.copy_(
             torch.tensor(pos_list, dtype=torch.long), non_blocking=False
         )
 
         # Unmask newly written position for every active slot in ONE vectorized device scatter!
-        idx_4d = state.positions.view(b_bkt, 1, 1, 1)
-        self.slot_bool_mask[:b_bkt].scatter_(3, idx_4d, False)
+        idx_4d = pos_buf.view(b_run, 1, 1, 1)
+        self.slot_bool_mask[:b_run].scatter_(3, idx_4d, False)
         if self.slot_add_mask is not None:
-            self.slot_add_mask[:b_bkt].scatter_(3, idx_4d, 0.0)
+            self.slot_add_mask[:b_run].scatter_(3, idx_4d, 0.0)
 
-        if state.graph is not None:
+        if use_graph:
             state.graph.replay()
             next_toks = state.out_tokens.tolist()
         else:
-            out = self.forward_decode_varpos(state.token_ids, state.positions, b_bkt=b_bkt)
+            out = self.forward_decode_varpos(tok_buf, pos_buf, b_bkt=b_run)
             next_toks = out.tolist()
 
         now = time.perf_counter()
         self.stats_decode_steps += 1
         self.stats_total_active_slots += len(self.decoding_slots)
-        self.stats_total_padded_slots += b_bkt - len(self.decoding_slots)
+        self.stats_total_padded_slots += b_run - len(self.decoding_slots)
 
         finished_slots: List[int] = []
         for slot_id, req in self.decoding_slots.items():

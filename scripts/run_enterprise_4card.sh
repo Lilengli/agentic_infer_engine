@@ -36,7 +36,8 @@ python3 enterprise_engine/bench_enterprise_4card.py \
   --concurrencies ${CONCURRENCIES:-16 32 64 65} \
   --prompt-len "${PROMPT_LEN:-1024}" \
   --gen-len "${GEN_LEN:-256}" \
-  --max-slots "${MAX_SLOTS:-24}" \
+  --max-slots "${MAX_SLOTS:-48}" \
+  --max-graph-batch "${MAX_GRAPH_BATCH:-32}" \
   --max-seq-len "${MAX_SEQ_LEN:-1536}" \
   --chunk-size "${CHUNK_SIZE:-512}" \
   --max-buckets "${MAX_BUCKETS:-7}" \

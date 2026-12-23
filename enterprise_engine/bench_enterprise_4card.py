@@ -23,10 +23,13 @@ from enterprise_engine.server_dp4 import DP4Coordinator, ServingBenchmarkMetrics
 
 
 # Verified 4-card official vllm-ascend baselines on the exact same 4x Ascend 910B2C node
-# (Qwen3-30B-A3B, input=1024, output=256, TP=4/EP=4, max_concurrency=64 and 65)
-VLLM_4CARD_REF = {
-    64: {"out_tok_s": 1452.0, "tpot_ms": 42.98, "p99_ttft_ms": 433.0},
-    65: {"out_tok_s": 1042.0, "tpot_ms": 56.13, "p99_ttft_ms": 4201.0},
+# (Qwen3-30B-A3B, input=1024, output=256):
+#   DP=4 x TP=1 W8A8: conc=16 (448.75), conc=32 (825.80), conc=64 (1387.25), conc=65 (1226.04)
+VLLM_4CARD_DP4_REF = {
+    16: {"out_tok_s": 448.75, "tpot_ms": 33.16, "p99_ttft_ms": 982.50},
+    32: {"out_tok_s": 825.80, "tpot_ms": 35.77, "p99_ttft_ms": 1179.31},
+    64: {"out_tok_s": 1387.25, "tpot_ms": 41.93, "p99_ttft_ms": 2080.95},
+    65: {"out_tok_s": 1226.04, "tpot_ms": 49.37, "p99_ttft_ms": 1469.44},
 }
 
 
@@ -66,10 +69,12 @@ def main() -> int:
     parser.add_argument("--prompt-len", type=int, default=1024)
     parser.add_argument("--gen-len", type=int, default=256)
     parser.add_argument("--num-prompts-mult", type=int, default=2, help="num_prompts = max(C * mult, 32)")
-    parser.add_argument("--max-slots", type=int, default=24, help="Max KV slots per DP replica (4x24=96)")
+    parser.add_argument("--max-slots", type=int, default=48, help="Max KV slots per DP replica (4x48=192)")
+    parser.add_argument("--max-graph-batch", type=int, default=32, help="Max ACLGraph bucket per replica (4x32=128)")
     parser.add_argument("--max-seq-len", type=int, default=1536, help="128-aligned KV buffer length")
     parser.add_argument("--chunk-size", type=int, default=512)
     parser.add_argument("--max-buckets", type=int, default=7, help="Ascend 910B Stream budget <= 7")
+    parser.add_argument("--bucket-anchors", type=int, nargs="+", default=[1, 4, 8])
     parser.add_argument("--buckets", type=int, nargs="+", default=None, help="Optional manual bucket list override for ablation")
     parser.add_argument("--target-local-b", type=float, default=16.0)
     parser.add_argument("--moe-crossover-t", type=int, default=12)
@@ -82,10 +87,12 @@ def main() -> int:
         device_ids=args.devices,
         quant=args.quant,
         max_slots_per_replica=args.max_slots,
+        max_graph_batch=args.max_graph_batch,
         max_seq_len=args.max_seq_len,
         chunk_size=args.chunk_size,
         buckets=args.buckets,
         max_buckets=args.max_buckets,
+        bucket_anchors=args.bucket_anchors,
         target_mean_local_b=args.target_local_b,
         moe_crossover_t=args.moe_crossover_t,
         use_aclgraph=not args.no_aclgraph,
@@ -148,13 +155,13 @@ def main() -> int:
         )
         print(
             f"{'Conc':>5} | {'OutTok/s':>9} | {'MeanTPOT':>9} | {'MeanTTFT':>9} | "
-            f"{'P99TTFT':>9} | {'PadWaste':>8} | {'vs vLLM-4Card':>15}"
+            f"{'P99TTFT':>9} | {'PadWaste':>8} | {'vs vLLM-DP4':>15}"
         )
         print("-" * 82)
         for m in all_metrics:
             vs_str = "-"
-            if m.concurrency in VLLM_4CARD_REF and args.prompt_len == 1024 and args.gen_len == 256:
-                ref = VLLM_4CARD_REF[m.concurrency]
+            if m.concurrency in VLLM_4CARD_DP4_REF and args.prompt_len == 1024 and args.gen_len == 256:
+                ref = VLLM_4CARD_DP4_REF[m.concurrency]
                 sp = m.output_tok_per_s / ref["out_tok_s"]
                 vs_str = f"{sp:.2f}x ({ref['out_tok_s']:.0f})"
             print(
