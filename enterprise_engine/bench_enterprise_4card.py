@@ -35,9 +35,14 @@ VLLM_4CARD_DP4_W8A8_REF = {
     65: {"out_tok_s": 1226.04, "tpot_ms": 49.37, "p99_ttft_ms": 1469.44},
 }
 
-VLLM_4CARD_TP4_BF16_REF = {
-    64: {"out_tok_s": 1452.27, "tpot_ms": 42.98, "p99_ttft_ms": 433.40},
-    65: {"out_tok_s": 1042.03, "tpot_ms": 56.13, "p99_ttft_ms": 4200.88},
+# Verified 4-card Full-Opt vllm-ascend DP=2 x TP=2 x EP=4 BF16 on exact same 2+2 HCCS node
+# (with --async-scheduling, --enable-chunked-prefill, --max-num-batched-tokens 8192,
+#  FULL_DECODE_ONLY + our exact 7-bucket [1,8,16,24,32,34,40]!)
+VLLM_4CARD_DP2TP2_BF16_REF = {
+    16: {"out_tok_s": 469.18, "tpot_ms": 30.33, "p99_ttft_ms": 1364.32},
+    32: {"out_tok_s": 807.02, "tpot_ms": 35.20, "p99_ttft_ms": 1686.62},
+    64: {"out_tok_s": 1334.14, "tpot_ms": 42.77, "p99_ttft_ms": 2645.49},
+    65: {"out_tok_s": 1427.65, "tpot_ms": 41.33, "p99_ttft_ms": 1621.78},
 }
 
 
@@ -161,8 +166,8 @@ def main() -> int:
             _print_vllm_style_block(m)
 
         # 3. Summary Comparison Table
-        ref_map = VLLM_4CARD_TP4_BF16_REF if args.quant == "bf16" else VLLM_4CARD_DP4_W8A8_REF
-        ref_col = "vs vLLM-TP4BF16" if args.quant == "bf16" else "vs vLLM-DP4"
+        ref_map = VLLM_4CARD_DP2TP2_BF16_REF if args.quant == "bf16" else VLLM_4CARD_DP4_W8A8_REF
+        ref_col = "vs vLLM-FullOpt" if args.quant == "bf16" else "vs vLLM-DP4"
         print(
             f"=== µSmith-Ascend Regime-II Summary (Qwen3-30B-A3B, DP={coord.num_replicas} x TP={coord.tp_size} "
             f"{args.quant.upper()}, in={args.prompt_len}, out={args.gen_len}) ==="

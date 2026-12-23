@@ -184,7 +184,7 @@ def _varpos_decode_attention(
 
 
 def _route_regime2(moe, x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Regime-II Router unlocking custom FusedTopkSoftmaxRenorm up to B=48 (all 48 AIV cores!)."""
+    """Regime-II Router unlocking custom FusedTopkSoftmaxRenorm up to B=64 (48 AIV cores!)."""
     router_logits = F.linear(x_2d, moe.gate_weight)  # [T, E]
     fused_router = get_kernel("fused_topk_softmax_renorm")
     if (
@@ -192,7 +192,7 @@ def _route_regime2(moe, x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
         and moe.norm_topk_prob
         and x_2d.device.type == "npu"
         and router_logits.dtype == torch.bfloat16
-        and x_2d.shape[0] <= 48
+        and x_2d.shape[0] <= 64
     ):
         return fused_router(router_logits, moe.top_k)
 
@@ -225,19 +225,37 @@ def _forward_compact_grouped_moe_w8a8(
     return grp_wsum(dn_i32, act_sc, moe.w_down_scale, topk_indices, topk_weights, inv_perm)
 
 
+def _forward_compact_grouped_moe_bf16(
+    moe,
+    x_2d: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_indices: torch.Tensor,
+) -> torch.Tensor:
+    """Stage-5 Regime-II Specialized Compact Grouped BF16 MoE (zero empty experts + M<=16 Cube reuse!)."""
+    grp_op = get_kernel("fused_moe_compact_group_bf16")
+    grp_gemm = get_kernel("compact_grouped_cube_gemm_bf16")
+    grp_wsum = get_kernel("fused_gather_weighted_sum_bf16")
+
+    x_g, inv_perm, act_exp, act_st, act_cnt, num_act = grp_op(x_2d, topk_indices, moe.num_experts)
+    gu = grp_gemm(x_g, moe.w_gate_up, act_exp, act_st, act_cnt, num_act)
+    act = moe._swiglu(gu)
+    dn = grp_gemm(act, moe.w_down, act_exp, act_st, act_cnt, num_act)
+    return grp_wsum(dn, topk_weights, inv_perm)
+
+
 def _forward_moe_regime2(
     moe,
     x: torch.Tensor,
     crossover_t: int,
     grouped_min_t: int = 5,
-    grouped_max_t: int = 48,
+    grouped_max_t: int = 64,
 ) -> torch.Tensor:
-    """3-Tier Roofline-Specialized MoE Dispatcher (zero HCCL for TP=1):
+    """3-Tier Roofline-Specialized MoE Dispatcher (supports both W8A8 & Lossless BF16 across TP=1/2/4):
 
-      1. Regime I  (T <  grouped_min_t, e.g. B=1..4): Custom IndexedCubeGemvInt8 (zero grouping overhead)
-      2. Regime II (grouped_min_t <= T <= grouped_max_t, e.g. B=5..48): Custom CompactGroupedCubeGemmInt8
-         (strips empty experts + packs colliding tokens M<=16 into 1 Cube pass + L2 INT32 epilogues!)
-      3. Prefill   (T >  grouped_max_t, e.g. 512..2048): CANN Token-Grouped W8A8 npu_grouped_matmul
+      1. Regime I  (T <  grouped_min_t, e.g. B=1..4): Custom IndexedCubeGemv[Int8] (zero grouping overhead)
+      2. Regime II (grouped_min_t <= T <= grouped_max_t, e.g. B=5..64): Custom CompactGroupedCubeGemm[Int8|Bf16]
+         (strips empty experts + packs colliding tokens M<=16 into 1 Cube pass + zero-atomic gather!)
+      3. Prefill   (T >  grouped_max_t, e.g. 512..8192): CANN Token-Grouped npu_grouped_matmul
     """
     orig_shape = x.shape
     x_2d = x.reshape(-1, moe.hidden_size)
@@ -267,7 +285,15 @@ def _forward_moe_regime2(
             out = moe._forward_cpu_ref_w8a8(x_2d, topk_weights, topk_indices)
     else:
         if x_2d.device.type == "npu":
-            if (
+            has_grouped_bf16 = (
+                x_2d.dtype == torch.bfloat16
+                and get_kernel("fused_moe_compact_group_bf16") is not None
+                and get_kernel("compact_grouped_cube_gemm_bf16") is not None
+                and get_kernel("fused_gather_weighted_sum_bf16") is not None
+            )
+            if has_grouped_bf16 and grouped_min_t <= num_tokens <= grouped_max_t:
+                out = _forward_compact_grouped_moe_bf16(moe, x_2d, topk_weights, topk_indices)
+            elif (
                 get_kernel("indexed_cube_gemv") is not None
                 and x_2d.dtype == torch.bfloat16
                 and num_tokens <= crossover_t
