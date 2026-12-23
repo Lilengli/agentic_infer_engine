@@ -455,10 +455,126 @@ def test_tp2_bf16_lockstep_parity() -> None:
     print("[PASS] test_tp2_bf16_lockstep_parity: 2-process Gloo TP=2 BF16 matched TP=1 100% token-for-token!")
 
 
+def test_cann_prefill_fastpath_toggle() -> None:
+    from enterprise_engine.worker import get_cann_prefill_fastpaths, set_cann_prefill_fastpaths
+
+    prev = set_cann_prefill_fastpaths(moe_permute=True, gating_topk=True, pfa_sparse_mode2=True)
+    cur = get_cann_prefill_fastpaths()
+    assert cur == {"moe_permute": True, "gating_topk": True, "pfa_sparse_mode2": True}
+    set_cann_prefill_fastpaths(moe_permute=False, gating_topk=False, pfa_sparse_mode2=False)
+    assert get_cann_prefill_fastpaths() == {"moe_permute": False, "gating_topk": False, "pfa_sparse_mode2": False}
+    set_cann_prefill_fastpaths(**prev)
+    print("[PASS] test_cann_prefill_fastpath_toggle: Stage-5B CANN fastpath override & restore verified!")
+
+
+def test_modelslim_w8a8_export_and_bit_exact_load() -> None:
+    import json
+    import tempfile
+    from safetensors.torch import save_file
+    from musmith_npu.weights import load_qwen3_moe_weights
+    from scripts.export_modelslim_w8a8 import export_modelslim_w8a8
+
+    torch.manual_seed(202612)
+    cfg = Qwen3MoEConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=16,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        num_experts=4,
+        num_experts_per_tok=2,
+        norm_topk_prob=True,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        max_position_embeddings=64,
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "bf16_src"
+        dst_hybrid = Path(td) / "w8a8_hybrid"
+        dst_full = Path(td) / "w8a8_full"
+        src.mkdir()
+
+        # Build a realistic 2-shard BF16 HF checkpoint
+        shard1, shard2 = {}, {}
+        shard1["model.embed_tokens.weight"] = torch.randn((cfg.vocab_size, cfg.hidden_size), dtype=torch.bfloat16)
+        shard1["model.norm.weight"] = torch.ones((cfg.hidden_size,), dtype=torch.bfloat16)
+        shard2["lm_head.weight"] = torch.randn((cfg.vocab_size, cfg.hidden_size), dtype=torch.bfloat16)
+        for li in range(cfg.num_hidden_layers):
+            target = shard1 if li == 0 else shard2
+            p = f"model.layers.{li}"
+            target[f"{p}.input_layernorm.weight"] = torch.ones((cfg.hidden_size,), dtype=torch.bfloat16)
+            target[f"{p}.post_attention_layernorm.weight"] = torch.ones((cfg.hidden_size,), dtype=torch.bfloat16)
+            target[f"{p}.self_attn.q_proj.weight"] = torch.randn((cfg.num_attention_heads * cfg.head_dim, cfg.hidden_size), dtype=torch.bfloat16)
+            target[f"{p}.self_attn.k_proj.weight"] = torch.randn((cfg.num_key_value_heads * cfg.head_dim, cfg.hidden_size), dtype=torch.bfloat16)
+            target[f"{p}.self_attn.v_proj.weight"] = torch.randn((cfg.num_key_value_heads * cfg.head_dim, cfg.hidden_size), dtype=torch.bfloat16)
+            target[f"{p}.self_attn.o_proj.weight"] = torch.randn((cfg.hidden_size, cfg.num_attention_heads * cfg.head_dim), dtype=torch.bfloat16)
+            target[f"{p}.self_attn.q_norm.weight"] = torch.ones((cfg.head_dim,), dtype=torch.bfloat16)
+            target[f"{p}.self_attn.k_norm.weight"] = torch.ones((cfg.head_dim,), dtype=torch.bfloat16)
+            target[f"{p}.mlp.gate.weight"] = torch.randn((cfg.num_experts, cfg.hidden_size), dtype=torch.bfloat16)
+            for ei in range(cfg.num_experts):
+                ep = f"{p}.mlp.experts.{ei}"
+                target[f"{ep}.gate_proj.weight"] = torch.randn((cfg.moe_intermediate_size, cfg.hidden_size), dtype=torch.bfloat16)
+                target[f"{ep}.up_proj.weight"] = torch.randn((cfg.moe_intermediate_size, cfg.hidden_size), dtype=torch.bfloat16)
+                target[f"{ep}.down_proj.weight"] = torch.randn((cfg.hidden_size, cfg.moe_intermediate_size), dtype=torch.bfloat16)
+
+        save_file(shard1, str(src / "model-00001-of-00002.safetensors"))
+        save_file(shard2, str(src / "model-00002-of-00002.safetensors"))
+        wmap = {k: "model-00001-of-00002.safetensors" for k in shard1}
+        wmap.update({k: "model-00002-of-00002.safetensors" for k in shard2})
+        (src / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wmap}), encoding="utf-8")
+        (src / "config.json").write_text(json.dumps({"model_type": "qwen3_moe"}), encoding="utf-8")
+
+        # 1. Export HYBRID ModelSlim W8A8_DYNAMIC (exact parity with µSmith-Ascend!)
+        export_modelslim_w8a8(src, dst_hybrid, scope="hybrid", verbose=False)
+        qdesc_h = json.loads((dst_hybrid / "quant_model_description.json").read_text(encoding="utf-8"))
+        assert qdesc_h["model_quant_type"] == "W8A8_DYNAMIC"
+        assert qdesc_h["model.layers.0.mlp.experts.0.gate_proj.weight"] == "W8A8_DYNAMIC"
+        assert qdesc_h["model.layers.0.mlp.experts.0.gate_proj.weight_scale"] == "W8A8_DYNAMIC"
+        assert qdesc_h["model.layers.0.mlp.experts.0.gate_proj.weight_offset"] == "W8A8_DYNAMIC"
+        assert qdesc_h["model.layers.0.self_attn.q_proj.weight"] == "FLOAT"
+        assert qdesc_h["lm_head.weight"] == "FLOAT"
+        assert (dst_hybrid / "config.json").is_symlink()
+
+        # 2. Export FULL ModelSlim W8A8_DYNAMIC
+        export_modelslim_w8a8(src, dst_full, scope="full", verbose=False)
+        qdesc_f = json.loads((dst_full / "quant_model_description.json").read_text(encoding="utf-8"))
+        assert qdesc_f["model.layers.0.self_attn.q_proj.weight"] == "W8A8_DYNAMIC"
+        assert qdesc_f["model.layers.0.self_attn.q_proj.weight_scale"] == "W8A8_DYNAMIC"
+        assert qdesc_f["lm_head.weight"] == "FLOAT"
+
+        # 3. Verify BIT-FOR-BIT IDENTICAL loading between BF16 on-the-fly quant & ModelSlim hybrid checkpoint!
+        ctx = DistContext(rank=0, local_rank=0, world_size=1, device=torch.device("cpu"), is_npu=False)
+        m_otf = Qwen3MoEModel(cfg=cfg, ctx=ctx, max_seq_len=64, dtype=torch.bfloat16, attn_backend="sdpa", quant="w8a8")
+        m_ms = Qwen3MoEModel(cfg=cfg, ctx=ctx, max_seq_len=64, dtype=torch.bfloat16, attn_backend="sdpa", quant="w8a8")
+        load_qwen3_moe_weights(m_otf, src, cfg, ctx, dtype=torch.bfloat16, quant="w8a8", verbose=False)
+        load_qwen3_moe_weights(m_ms, dst_hybrid, cfg, ctx, dtype=torch.bfloat16, quant="w8a8", verbose=False)
+
+        for li in range(cfg.num_hidden_layers):
+            assert torch.equal(m_otf.layers[li].wqkv, m_ms.layers[li].wqkv)
+            assert torch.equal(m_otf.layers[li].wo, m_ms.layers[li].wo)
+            assert torch.equal(m_otf.layers[li].moe.w_gate_up_i8, m_ms.layers[li].moe.w_gate_up_i8)
+            assert torch.equal(m_otf.layers[li].moe.w_gate_up_scale, m_ms.layers[li].moe.w_gate_up_scale)
+            assert torch.equal(m_otf.layers[li].moe.w_down_i8, m_ms.layers[li].moe.w_down_i8)
+            assert torch.equal(m_otf.layers[li].moe.w_down_scale, m_ms.layers[li].moe.w_down_scale)
+
+        # Also verify full-scope checkpoint loads safely (dequantizes int8 attn cleanly)
+        m_full = Qwen3MoEModel(cfg=cfg, ctx=ctx, max_seq_len=64, dtype=torch.bfloat16, attn_backend="sdpa", quant="w8a8")
+        load_qwen3_moe_weights(m_full, dst_full, cfg, ctx, dtype=torch.bfloat16, quant="w8a8", verbose=False)
+        assert (m_full.layers[0].wqkv.float() - m_otf.layers[0].wqkv.float()).abs().max().item() < 0.05
+
+    print("[PASS] test_modelslim_w8a8_export_and_bit_exact_load: ModelSlim W8A8_DYNAMIC hybrid/full export & 0-bit-diff load verified!")
+
+
 if __name__ == "__main__":
     test_bucket_planner()
     test_chunked_prefill_exact_parity()
     test_ragged_batched_chunked_prefill_parity()
     test_heterogeneous_continuous_batching_parity()
     test_tp2_bf16_lockstep_parity()
+    test_cann_prefill_fastpath_toggle()
+    test_modelslim_w8a8_export_and_bit_exact_load()
     print("\nALL ENTERPRISE ENGINE CPU TESTS PASSED!")

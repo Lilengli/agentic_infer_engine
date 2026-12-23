@@ -124,13 +124,31 @@ def load_qwen3_moe_weights(
         )
 
         # Fused QKV: [q_local + 2*kv_local, hidden_size]
-        wq = reader.get_row_slice(f"{prefix}.self_attn.q_proj.weight", q_s, q_e)
-        wk = reader.get_row_slice(f"{prefix}.self_attn.k_proj.weight", kv_s, kv_e)
-        wv = reader.get_row_slice(f"{prefix}.self_attn.v_proj.weight", kv_s, kv_e)
+        def _load_row_bf16(base_key: str, s: int, e: int) -> torch.Tensor:
+            w = reader.get_row_slice(f"{base_key}.weight", s, e)
+            if w.dtype == torch.int8 and reader.has(f"{base_key}.weight_scale"):
+                sc = reader.get_row_slice(f"{base_key}.weight_scale", s, e).float()
+                if sc.ndim == 1:
+                    sc = sc.unsqueeze(-1)
+                w = w.float() * sc
+            return w
+
+        def _load_col_bf16(base_key: str, s: int, e: int) -> torch.Tensor:
+            w = reader.get_col_slice(f"{base_key}.weight", s, e)
+            if w.dtype == torch.int8 and reader.has(f"{base_key}.weight_scale"):
+                sc = reader.get_tensor(f"{base_key}.weight_scale").float()
+                if sc.ndim == 1:
+                    sc = sc.unsqueeze(-1)
+                w = w.float() * sc
+            return w
+
+        wq = _load_row_bf16(f"{prefix}.self_attn.q_proj", q_s, q_e)
+        wk = _load_row_bf16(f"{prefix}.self_attn.k_proj", kv_s, kv_e)
+        wv = _load_row_bf16(f"{prefix}.self_attn.v_proj", kv_s, kv_e)
         wqkv_nk = torch.cat([wq, wk, wv], dim=0)
 
         # O proj (col-sharded): [hidden_size, q_local]
-        wo_nk = reader.get_col_slice(f"{prefix}.self_attn.o_proj.weight", q_s, q_e)
+        wo_nk = _load_col_bf16(f"{prefix}.self_attn.o_proj", q_s, q_e)
 
         # Keep tiny Attention QKV/O projections (~1.8 GB total) in BF16:
         # Microbench on 910B2C proved BF16 F.linear beats W8A8 dyn_quant+quant_matmul at B=1..4,
@@ -152,23 +170,39 @@ def load_qwen3_moe_weights(
             reader.get_tensor(f"{prefix}.mlp.gate.weight").to(dtype=dtype, device=dev)
         )
 
-        # Stack all 128 experts per layer on CPU (quantize on-the-fly if W8A8 -> 50% HBM!)
+        # Stack all 128 experts per layer on CPU:
+        #   - If checkpoint already stores ModelSlim W8A8_DYNAMIC (`int8` weight + `weight_scale`),
+        #     load them directly with ZERO re-quantization (bit-for-bit identical to vllm-ascend!).
+        #   - Otherwise quantize BF16 -> INT8 on-the-fly with the exact same symmetric per-channel rule.
         w13_list, w2_list = [], []
         s13_list, s2_list = [], []
         for e_idx in range(cfg.num_experts):
             ep = f"{prefix}.mlp.experts.{e_idx}"
-            wg = reader.get_row_slice(f"{ep}.gate_proj.weight", i_s, i_e)   # [I_local, H]
-            wu = reader.get_row_slice(f"{ep}.up_proj.weight", i_s, i_e)     # [I_local, H]
-            wd = reader.get_col_slice(f"{ep}.down_proj.weight", i_s, i_e)   # [H, I_local]
-            w13_nk = torch.cat([wg, wu], dim=0)
+            wg_key = f"{ep}.gate_proj.weight"
+            wu_key = f"{ep}.up_proj.weight"
+            wd_key = f"{ep}.down_proj.weight"
+            wg = reader.get_row_slice(wg_key, i_s, i_e)   # [I_local, H]
+            wu = reader.get_row_slice(wu_key, i_s, i_e)   # [I_local, H]
+            wd = reader.get_col_slice(wd_key, i_s, i_e)   # [H, I_local]
             if is_w8a8:
-                q13, sc13 = _quantize_nk_to_kn_int8(w13_nk)
-                q2, sc2 = _quantize_nk_to_kn_int8(wd)
+                if wg.dtype == torch.int8 and reader.has(f"{ep}.gate_proj.weight_scale"):
+                    sg = reader.get_row_slice(f"{ep}.gate_proj.weight_scale", i_s, i_e).float().reshape(-1)
+                    su = reader.get_row_slice(f"{ep}.up_proj.weight_scale", i_s, i_e).float().reshape(-1)
+                    sd = reader.get_tensor(f"{ep}.down_proj.weight_scale").float().reshape(-1)
+                    q13 = torch.cat([wg, wu], dim=0).transpose(0, 1).contiguous()
+                    sc13 = torch.cat([sg, su], dim=0).contiguous()
+                    q2 = wd.transpose(0, 1).contiguous()
+                    sc2 = sd.contiguous()
+                else:
+                    w13_nk = torch.cat([wg, wu], dim=0)
+                    q13, sc13 = _quantize_nk_to_kn_int8(w13_nk)
+                    q2, sc2 = _quantize_nk_to_kn_int8(wd)
                 w13_list.append(q13)
                 s13_list.append(sc13)
                 w2_list.append(q2)
                 s2_list.append(sc2)
             else:
+                w13_nk = torch.cat([wg, wu], dim=0)
                 w13_list.append(w13_nk.transpose(0, 1).contiguous())
                 w2_list.append(wd.transpose(0, 1).contiguous())
 

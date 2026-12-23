@@ -29,6 +29,10 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     uint32_t numTokens = static_cast<uint32_t>(ls.GetDim(0));
     uint32_t numExperts = static_cast<uint32_t>(ls.GetDim(1));
     uint32_t topK = static_cast<uint32_t>(ws.GetDim(1));
+    if (numTokens == 0U || numExperts == 0U || numExperts > 256U ||
+        topK == 0U || topK > 16U || topK > numExperts) {
+        return ge::GRAPH_FAILED;
+    }
 
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t aivNum = ascendcPlatform.GetCoreNumAiv();

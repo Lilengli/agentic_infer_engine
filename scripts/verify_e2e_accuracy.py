@@ -49,7 +49,12 @@ import torch
 import torch.nn.functional as F
 
 import musmith_npu.kernels as kernels_mod
-from enterprise_engine.worker import EnterpriseReplicaWorker, EnterpriseRequest
+from enterprise_engine.worker import (
+    EnterpriseReplicaWorker,
+    EnterpriseRequest,
+    get_cann_prefill_fastpaths,
+    set_cann_prefill_fastpaths,
+)
 from musmith_npu.config import Qwen3MoEConfig
 from musmith_npu.dist_utils import (
     DistContext,
@@ -152,6 +157,18 @@ def main() -> int:
     parser.add_argument("--gen-len", type=int, default=64)
     parser.add_argument("--max-seq-len", type=int, default=1024)
     parser.add_argument("--test-batches", type=int, nargs="+", default=[1, 8, 16, 32])
+    parser.add_argument(
+        "--save-ref",
+        type=str,
+        default="",
+        help="Save pure-unfused Pass-A reference logits & 64-tok greedy outputs to .pt (e.g. from BF16 TP=2)",
+    )
+    parser.add_argument(
+        "--load-ref",
+        type=str,
+        default="",
+        help="Load Pass-A reference .pt (e.g. BF16 ground truth) to audit W8A8 directly vs BF16!",
+    )
     parser.add_argument("--mock-cpu", action="store_true", help="Run fast local CPU smoke check")
     args = parser.parse_args()
 
@@ -209,75 +226,118 @@ def main() -> int:
         moe_crossover_t=16,
     )
 
-    # =========================================================================
-    # LEVEL 1: Full-Vocab 48-Layer Logit Fidelity across B = 1, 8, 16, 32
-    # =========================================================================
+    saved_cann_fastpaths = get_cann_prefill_fastpaths()
     if is_main:
-        print("\n--- [Level 1] 48-Layer Full-Vocab Logit Fidelity: Unfused Ref vs Custom Ascend C Kernels ---")
         print(
-            f"{'Batch':>5} | {'Active MoE Kernel':<28} | {'CosSim':>9} | {'KL_Div':>9} | "
-            f"{'L2_Rel':>9} | {'Top1%':>6} | {'Top5%':>6}"
+            f"[auditor] Probed Stage-5B CANN prefill fastpaths: {saved_cann_fastpaths} "
+            f"(strictly DISABLED during Reference Pass A, ENABLED during Accelerated Pass B/C!)",
+            flush=True,
         )
-        print("-" * 88)
 
-    # Build base reference logits for every prompt using ZERO custom ops, B=1 unchunked eager
-    kernels_mod._CUSTOM_KERNELS.clear()
-    ref_prefill_logits: List[torch.Tensor] = []
-    ref_decode1_logits: List[torch.Tensor] = []
-    ref_first_toks: List[int] = []
+    # =========================================================================
+    # LEVEL 1: Full-Vocab 48-Layer Logit Fidelity across Prefill + Decode B=1..32
+    # =========================================================================
+    if args.load_ref:
+        ref_blob = torch.load(args.load_ref, map_location="cpu", weights_only=False)
+        ref_label = ref_blob.get("ref_label", Path(args.load_ref).name)
+        ref_prefill_logits = ref_blob["ref_prefill_logits"]
+        ref_decode1_logits = ref_blob["ref_decode1_logits"]
+        ref_first_toks = ref_blob["ref_first_toks"]
+        ref_gens = ref_blob["ref_gens"]
+        if is_main:
+            print(f"[auditor] Loaded external ground-truth reference '{ref_label}' from {args.load_ref}", flush=True)
+    else:
+        ref_label = f"Unfused-{args.quant.upper()}-Ref"
+        # Build PURE unfused reference logits: ZERO custom Ascend C ops AND ZERO Stage-5B CANN fastpaths!
+        kernels_mod._CUSTOM_KERNELS.clear()
+        set_cann_prefill_fastpaths(moe_permute=False, gating_topk=False, pfa_sparse_mode2=False)
+        ref_prefill_logits = []
+        ref_decode1_logits = []
+        ref_first_toks = []
 
-    for p_ids in prompt_ids_list:
-        worker.reset_state()
-        t_p = torch.tensor([p_ids], dtype=torch.long, device=ctx.device)
-        lg0 = worker.forward_chunk_prefill(t_p, slot_id=0, start_pos=0, compute_next_token=True, return_logits=True)
-        tok0 = int(lg0.argmax(dim=-1).item())
-        worker._init_slot_mask_after_prefill(0, len(p_ids))
+        for p_ids in prompt_ids_list:
+            worker.reset_state()
+            t_p = torch.tensor([p_ids], dtype=torch.long, device=ctx.device)
+            lg0 = worker.forward_chunk_prefill(t_p, slot_id=0, start_pos=0, compute_next_token=True, return_logits=True)
+            tok0 = int(lg0.argmax(dim=-1).item())
+            worker._init_slot_mask_after_prefill(0, len(p_ids))
 
-        tok_in = torch.tensor([[tok0]], dtype=torch.long, device=ctx.device)
-        pos_in = torch.tensor([len(p_ids)], dtype=torch.long, device=ctx.device)
-        worker.slot_bool_mask[:1].scatter_(3, pos_in.view(1, 1, 1, 1), False)
-        if worker.slot_add_mask is not None:
-            worker.slot_add_mask[:1].scatter_(3, pos_in.view(1, 1, 1, 1), 0.0)
-        lg1 = worker.forward_decode_varpos(tok_in, pos_in, b_bkt=1, return_logits=True)
+            tok_in = torch.tensor([[tok0]], dtype=torch.long, device=ctx.device)
+            pos_in = torch.tensor([len(p_ids)], dtype=torch.long, device=ctx.device)
+            worker.slot_bool_mask[:1].scatter_(3, pos_in.view(1, 1, 1, 1), False)
+            if worker.slot_add_mask is not None:
+                worker.slot_add_mask[:1].scatter_(3, pos_in.view(1, 1, 1, 1), 0.0)
+            lg1 = worker.forward_decode_varpos(tok_in, pos_in, b_bkt=1, return_logits=True)
 
-        ref_prefill_logits.append(lg0[0].detach().cpu())
-        ref_decode1_logits.append(lg1[0].detach().cpu())
-        ref_first_toks.append(tok0)
-    synchronize(ctx)
-
-    # Now restore ALL 14 custom Ascend C ops and test heterogeneous Decode Step-1 at B = 1, 8, 16, 32!
-    kernels_mod._CUSTOM_KERNELS.update(saved_kernels)
-
-    for b_test in args.test_batches:
-        worker.reset_state()
-        # Prefill b_test slots using Ragged Batched Chunked Prefill (varying prompt lengths!)
-        batch_items = []
-        tok_list = []
-        pos_list = []
-        for s in range(b_test):
-            p_ids = prompt_ids_list[s % len(prompt_ids_list)]
-            batch_items.append((s, 0, p_ids, True))
-        _ = worker.forward_batched_chunk_prefill(batch_items, return_logits=False)
-        for s in range(b_test):
-            src_idx = s % len(prompt_ids_list)
-            p_len = len(prompt_ids_list[src_idx])
-            worker._init_slot_mask_after_prefill(s, p_len)
-            tok_list.append(ref_first_toks[src_idx])
-            pos_list.append(p_len)
-
-        tok_t = torch.tensor(tok_list, dtype=torch.long, device=ctx.device).view(b_test, 1)
-        pos_t = torch.tensor(pos_list, dtype=torch.long, device=ctx.device)
-        worker.slot_bool_mask[:b_test].scatter_(3, pos_t.view(b_test, 1, 1, 1), False)
-        if worker.slot_add_mask is not None:
-            worker.slot_add_mask[:b_test].scatter_(3, pos_t.view(b_test, 1, 1, 1), 0.0)
-
-        lg1_acc = worker.forward_decode_varpos(tok_t, pos_t, b_bkt=b_test, return_logits=True).detach().cpu()
+            ref_prefill_logits.append(lg0[0].detach().cpu())
+            ref_decode1_logits.append(lg1[0].detach().cpu())
+            ref_first_toks.append(tok0)
         synchronize(ctx)
 
-        ms = [
-            _logit_metrics(ref_decode1_logits[s % len(prompt_ids_list)], lg1_acc[s])
-            for s in range(b_test)
-        ]
+    if is_main:
+        print(
+            f"\n--- [Level 1] 48-Layer Full-Vocab Logit Fidelity: {ref_label} vs Full Accelerated Engine ---"
+        )
+        print(
+            f"{'Stage/B':>8} | {'N':>3} | {'Active Kernel / Fastpath':<28} | {'CosSim':>9} | {'KL_Div':>9} | "
+            f"{'L2_Rel':>9} | {'Top1%':>6} | {'Top5%':>6}"
+        )
+        print("-" * 98)
+
+    # Restore ALL custom Ascend C ops AND Stage-5B CANN prefill fastpaths!
+    kernels_mod._CUSTOM_KERNELS.update(saved_kernels)
+    set_cann_prefill_fastpaths(**saved_cann_fastpaths)
+
+    # 1A. Directly audit Stage-5B Ragged Batched Prefill (incl. uniform sparse_mode=2 + fused MoE permute!)
+    worker.reset_state()
+    prefill_items = [(s, 0, prompt_ids_list[s], True) for s in range(len(prompt_ids_list))]
+    lg0_acc = worker.forward_batched_chunk_prefill(prefill_items, return_logits=True).detach().cpu()
+    synchronize(ctx)
+    ms_pf = [_logit_metrics(ref_prefill_logits[s], lg0_acc[s]) for s in range(len(prompt_ids_list))]
+    avg_pf = {k: sum(m[k] for m in ms_pf) / len(ms_pf) for k in ms_pf[0]}
+    pf_label = "Stage5B-RaggedPrefill" if saved_cann_fastpaths["moe_permute"] else "RaggedPrefill"
+    if is_main:
+        print(
+            f"{'Prefill':>8} | {len(prompt_ids_list):>3} | {pf_label:<28} | {avg_pf['cos']:>9.6f} | "
+            f"{avg_pf['kl']:>9.2e} | {avg_pf['l2_rel']:>9.2e} | {avg_pf['top1']*100:>5.1f}% | "
+            f"{avg_pf['top5']*100:>5.1f}%",
+            flush=True,
+        )
+
+    # 1B. Audit Decode Step-1 across B = 1, 8, 16, 32 (for B < len(prompts), sweep ALL 10 prompts so N >= 10!)
+    for b_test in args.test_batches:
+        ms = []
+        num_waves = (len(prompt_ids_list) + b_test - 1) // b_test if b_test < len(prompt_ids_list) else 1
+        for wave in range(num_waves):
+            worker.reset_state()
+            batch_items = []
+            tok_list = []
+            pos_list = []
+            src_indices = []
+            for s in range(b_test):
+                src_idx = (wave * b_test + s) % len(prompt_ids_list)
+                src_indices.append(src_idx)
+                batch_items.append((s, 0, prompt_ids_list[src_idx], True))
+            _ = worker.forward_batched_chunk_prefill(batch_items, return_logits=False)
+            for s, src_idx in enumerate(src_indices):
+                p_len = len(prompt_ids_list[src_idx])
+                worker._init_slot_mask_after_prefill(s, p_len)
+                tok_list.append(ref_first_toks[src_idx])
+                pos_list.append(p_len)
+
+            tok_t = torch.tensor(tok_list, dtype=torch.long, device=ctx.device).view(b_test, 1)
+            pos_t = torch.tensor(pos_list, dtype=torch.long, device=ctx.device)
+            worker.slot_bool_mask[:b_test].scatter_(3, pos_t.view(b_test, 1, 1, 1), False)
+            if worker.slot_add_mask is not None:
+                worker.slot_add_mask[:b_test].scatter_(3, pos_t.view(b_test, 1, 1, 1), 0.0)
+
+            lg1_acc = worker.forward_decode_varpos(tok_t, pos_t, b_bkt=b_test, return_logits=True).detach().cpu()
+            synchronize(ctx)
+
+            for s, src_idx in enumerate(src_indices):
+                if wave * b_test + s < max(b_test, len(prompt_ids_list)):
+                    ms.append(_logit_metrics(ref_decode1_logits[src_idx], lg1_acc[s]))
+
         avg = {k: sum(m[k] for m in ms) / len(ms) for k in ms[0]}
 
         if args.mock_cpu:
@@ -289,7 +349,7 @@ def main() -> int:
 
         if is_main:
             print(
-                f"{b_test:>5} | {k_label:<28} | {avg['cos']:>9.6f} | {avg['kl']:>9.2e} | "
+                f"{f'Dec-B{b_test}':>8} | {len(ms):>3} | {k_label:<28} | {avg['cos']:>9.6f} | {avg['kl']:>9.2e} | "
                 f"{avg['l2_rel']:>9.2e} | {avg['top1']*100:>5.1f}% | {avg['top5']*100:>5.1f}%",
                 flush=True,
             )
@@ -303,20 +363,38 @@ def main() -> int:
             flush=True,
         )
 
-    # (A) Unfused B=1 Reference (zero custom ops, no chunking, no ACLGraph)
-    kernels_mod._CUSTOM_KERNELS.clear()
-    worker.use_aclgraph = False
-    worker.chunk_size = 1024
-    ref_gens: Dict[int, List[int]] = {}
-    for rid, p_ids in enumerate(prompt_ids_list):
-        worker.reset_state()
-        worker.add_request(EnterpriseRequest(req_id=rid, prompt_ids=p_ids, max_new_tokens=args.gen_len, ignore_eos=True))
-        res = worker.run_until_complete()
-        ref_gens[rid] = res[0].generated_ids
-    synchronize(ctx)
+    # (A) Unfused B=1 Reference (zero custom ops, zero Stage-5B CANN fastpaths, no chunking, no ACLGraph)
+    if not args.load_ref:
+        kernels_mod._CUSTOM_KERNELS.clear()
+        set_cann_prefill_fastpaths(moe_permute=False, gating_topk=False, pfa_sparse_mode2=False)
+        worker.use_aclgraph = False
+        worker.chunk_size = 1024
+        ref_gens = {}
+        for rid, p_ids in enumerate(prompt_ids_list):
+            worker.reset_state()
+            worker.add_request(EnterpriseRequest(req_id=rid, prompt_ids=p_ids, max_new_tokens=args.gen_len, ignore_eos=True))
+            res = worker.run_until_complete()
+            ref_gens[rid] = res[0].generated_ids
+        synchronize(ctx)
 
-    # (B) Accelerated B=1 (All 14 custom ops + ACLGraph)
+        if args.save_ref and is_main:
+            Path(args.save_ref).parent.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    "ref_label": ref_label,
+                    "quant": args.quant,
+                    "ref_prefill_logits": ref_prefill_logits,
+                    "ref_decode1_logits": ref_decode1_logits,
+                    "ref_first_toks": ref_first_toks,
+                    "ref_gens": ref_gens,
+                },
+                args.save_ref,
+            )
+            print(f"[auditor] Saved pure-unfused ground-truth reference to {args.save_ref}", flush=True)
+
+    # (B) Accelerated B=1 (All 14 custom ops + Stage-5B CANN fastpaths + ACLGraph)
     kernels_mod._CUSTOM_KERNELS.update(saved_kernels)
+    set_cann_prefill_fastpaths(**saved_cann_fastpaths)
     worker.use_aclgraph = bool((not args.mock_cpu) and ctx.is_npu)
     if worker.use_aclgraph:
         worker.warmup_and_capture_all_buckets(verbose=is_main)
@@ -382,11 +460,19 @@ def main() -> int:
         )
 
         if tokenizer is not None:
-            print("\n--- Side-by-Side Decoded Output Samples (Math, Code, Chinese) ---")
-            for rid in (0, 2, 6, 7):
+            print("\n--- Side-by-Side Decoded Output Samples (All Diverging Prompts + Core Samples) ---")
+            show_rids = sorted(
+                {0, 2, 6, 7}
+                | {
+                    rid
+                    for rid in range(len(EVAL_PROMPTS))
+                    if ref_gens[rid] != acc_cb_gens[rid] or acc_b1_gens[rid] != acc_cb_gens[rid]
+                }
+            )
+            for rid in show_rids:
                 name, _ = EVAL_PROMPTS[rid]
-                txt_ref = tokenizer.decode(ref_gens[rid], skip_special_tokens=True).replace("\n", " ")[:180]
-                txt_cb = tokenizer.decode(acc_cb_gens[rid], skip_special_tokens=True).replace("\n", " ")[:180]
+                txt_ref = tokenizer.decode(ref_gens[rid], skip_special_tokens=True).replace("\n", " ")[:200]
+                txt_cb = tokenizer.decode(acc_cb_gens[rid], skip_special_tokens=True).replace("\n", " ")[:200]
                 print(f"[{name}][REF ] {txt_ref}")
                 print(f"[{name}][CB16] {txt_cb}\n")
 

@@ -13,7 +13,8 @@ _CUSTOM_KERNELS: Dict[str, Callable] = {}
 _LOADED = False
 
 
-_SLOT_CHARS = "0123456789abcdefghijklmnopqrstuvwxyz"
+# Exclude 'i' so slot_idx=18 never collides with original "libcust_opapi.so" (slot_idx=0)!
+_SLOT_CHARS = "0123456789abcdefghjklmnopqrstuvwxyz"
 
 
 def _load_unique_opapi(opapi_path: str, slot_idx: int) -> None:
@@ -28,8 +29,13 @@ def _load_unique_opapi(opapi_path: str, slot_idx: int) -> None:
     tag = f"libcust_opap{_SLOT_CHARS[slot_idx]}.so".encode("ascii")
     assert len(tag) == len(b"libcust_opapi.so")
     patched_p = src_p.parent / tag.decode("ascii")
-    if not patched_p.is_file():
-        patched_p.write_bytes(src_p.read_bytes().replace(b"libcust_opapi.so", tag))
+    need_write = (not patched_p.is_file()) or (
+        patched_p.stat().st_mtime_ns < src_p.stat().st_mtime_ns
+    )
+    if need_write:
+        tmp_p = src_p.parent / f".{tag.decode('ascii')}.{os.getpid()}.tmp"
+        tmp_p.write_bytes(src_p.read_bytes().replace(b"libcust_opapi.so", tag))
+        os.replace(tmp_p, patched_p)
     ctypes.CDLL(str(patched_p), mode=ctypes.RTLD_GLOBAL)
 
 

@@ -209,8 +209,34 @@ _HAS_FUSED_GATING_TOPK = False
 _HAS_PFA_SPARSE_MODE2 = False
 
 
+def get_cann_prefill_fastpaths() -> Dict[str, bool]:
+    return {
+        "moe_permute": _HAS_FUSED_MOE_PERMUTE,
+        "gating_topk": _HAS_FUSED_GATING_TOPK,
+        "pfa_sparse_mode2": _HAS_PFA_SPARSE_MODE2,
+    }
+
+
+def set_cann_prefill_fastpaths(
+    *,
+    moe_permute: Optional[bool] = None,
+    gating_topk: Optional[bool] = None,
+    pfa_sparse_mode2: Optional[bool] = None,
+) -> Dict[str, bool]:
+    """Override Stage-5B CANN prefill fastpath flags (returns previous values for restoration)."""
+    global _HAS_FUSED_MOE_PERMUTE, _HAS_FUSED_GATING_TOPK, _HAS_PFA_SPARSE_MODE2
+    prev = get_cann_prefill_fastpaths()
+    if moe_permute is not None:
+        _HAS_FUSED_MOE_PERMUTE = bool(moe_permute)
+    if gating_topk is not None:
+        _HAS_FUSED_GATING_TOPK = bool(gating_topk)
+    if pfa_sparse_mode2 is not None:
+        _HAS_PFA_SPARSE_MODE2 = bool(pfa_sparse_mode2)
+    return prev
+
+
 def _probe_cann_prefill_fastpaths(device: torch.device, verbose: bool = False) -> None:
-    """One-time runtime capability & accuracy self-test for CANN fused Prefill fastpaths."""
+    """One-time runtime capability & strict mathematical accuracy self-test for CANN Prefill fastpaths."""
     global _CANN_PREFILL_PROBED, _HAS_FUSED_MOE_PERMUTE, _HAS_FUSED_GATING_TOPK, _HAS_PFA_SPARSE_MODE2
     if _CANN_PREFILL_PROBED:
         return
@@ -218,27 +244,54 @@ def _probe_cann_prefill_fastpaths(device: torch.device, verbose: bool = False) -
     if not (HAS_TORCH_NPU and device.type == "npu"):
         return
 
-    # 1. Probe npu_moe_token_permute + npu_moe_token_unpermute exact parity
+    # 1. Strict probe for npu_moe_token_permute + bincount(group_list) + npu_moe_token_unpermute:
+    #    Applies an EXPERT-ID-DEPENDENT multiplier (e + 1.0) keyed by `bincount` offsets between
+    #    permute and unpermute (with an empty expert e=1 to test sparse counts!) so ANY misalignment
+    #    between perm_x row ordering and group_list fails immediately!
     if hasattr(torch_npu, "npu_moe_token_permute") and hasattr(torch_npu, "npu_moe_token_unpermute"):
         try:
-            x = torch.randn((4, 64), dtype=torch.bfloat16, device=device)
-            idx = torch.tensor([[0, 2], [2, 1], [1, 0], [3, 2]], dtype=torch.int32, device=device)
-            w = torch.tensor([[0.6, 0.4], [0.7, 0.3], [0.5, 0.5], [0.8, 0.2]], dtype=torch.bfloat16, device=device)
+            g = torch.Generator(device="cpu").manual_seed(2026)
+            x = torch.randn((6, 64), generator=g, dtype=torch.float32).to(device=device, dtype=torch.bfloat16)
+            # Expert 1 intentionally has count 0 to verify empty-expert bincount alignment!
+            idx = torch.tensor(
+                [[2, 0], [3, 2], [0, 3], [2, 3], [0, 2], [3, 0]], dtype=torch.int32, device=device
+            )
+            w = torch.tensor(
+                [[0.6, 0.4], [0.7, 0.3], [0.5, 0.5], [0.8, 0.2], [0.3, 0.7], [0.9, 0.1]],
+                dtype=torch.bfloat16,
+                device=device,
+            )
             perm_x, row_idx = torch_npu.npu_moe_token_permute(x, idx)
-            out_f = torch_npu.npu_moe_token_unpermute(perm_x, row_idx, probs=w)
-            # Verify against exact weighted sum (here permute->unpermute is identity * sum(w) == x)
-            err = (out_f.float() - x.float()).abs().max().item()
-            if out_f.shape == x.shape and err < 5e-2:
+            group_list = torch.bincount(idx.reshape(-1), minlength=4).to(torch.int64)
+            exp_mult_table = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32, device=device)
+            row_mult = torch.repeat_interleave(exp_mult_table, group_list).unsqueeze(-1)
+            perm_scaled = (perm_x.float() * row_mult).to(torch.bfloat16)
+            out_f = torch_npu.npu_moe_token_unpermute(perm_scaled, row_idx, probs=w)
+
+            # Exact PyTorch ground truth: sum_k w[t, k] * (idx[t, k] + 1.0) * x[t]
+            gt_coeff = (w.float() * (idx.float() + 1.0)).sum(dim=-1, keepdim=True)
+            gt_out = x.float() * gt_coeff
+            err = (out_f.float() - gt_out).abs().max().item()
+            if out_f.shape == x.shape and perm_x.shape == (12, 64) and err < 5e-2:
                 _HAS_FUSED_MOE_PERMUTE = True
         except Exception:
             _HAS_FUSED_MOE_PERMUTE = False
 
-    # 2. Probe npu_moe_gating_top_k_softmax for large-T Prefill routing
+    # 2. Strict probe for npu_moe_gating_top_k_softmax vs PyTorch FP32 softmax + topk
     if hasattr(torch_npu, "npu_moe_gating_top_k_softmax"):
         try:
-            lg = torch.randn((8, 128), dtype=torch.bfloat16, device=device)
+            g = torch.Generator(device="cpu").manual_seed(2027)
+            lg = torch.randn((8, 128), generator=g, dtype=torch.float32).to(device=device, dtype=torch.bfloat16)
             tw, ti, _ = torch_npu.npu_moe_gating_top_k_softmax(lg, k=8)
-            if tw.shape == (8, 8) and ti.shape == (8, 8):
+            tw_norm = tw.float() / (tw.float().sum(dim=-1, keepdim=True) + 1e-12)
+
+            ref_probs = F.softmax(lg.float(), dim=-1)
+            ref_w, ref_i = torch.topk(ref_probs, 8, dim=-1)
+            ref_w = ref_w / (ref_w.sum(dim=-1, keepdim=True) + 1e-12)
+
+            idx_match = torch.equal(torch.sort(ti.to(torch.int64), dim=-1).values, torch.sort(ref_i, dim=-1).values)
+            w_err = (torch.sort(tw_norm, dim=-1).values - torch.sort(ref_w, dim=-1).values).abs().max().item()
+            if tw.shape == (8, 8) and ti.shape == (8, 8) and idx_match and w_err < 2e-2:
                 _HAS_FUSED_GATING_TOPK = True
         except Exception:
             _HAS_FUSED_GATING_TOPK = False

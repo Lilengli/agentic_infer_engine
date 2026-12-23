@@ -88,10 +88,12 @@ extern "C" __global__ __aicore__ void fused_dequant_swiglu_dyn_quant(
     event_t evMte2S = static_cast<event_t>(pipe.FetchEventID(HardEvent::MTE2_S));
     event_t evSMte2 = static_cast<event_t>(pipe.FetchEventID(HardEvent::S_MTE2));
     event_t evMte2V = static_cast<event_t>(pipe.FetchEventID(HardEvent::MTE2_V));
+    event_t evVMte2 = static_cast<event_t>(pipe.FetchEventID(HardEvent::V_MTE2));
     event_t evVS = static_cast<event_t>(pipe.FetchEventID(HardEvent::V_S));
     event_t evVMte3 = static_cast<event_t>(pipe.FetchEventID(HardEvent::V_MTE3));
     event_t evSMte3 = static_cast<event_t>(pipe.FetchEventID(HardEvent::S_MTE3));
     event_t evMte3V = static_cast<event_t>(pipe.FetchEventID(HardEvent::MTE3_V));
+    event_t evMte3S = static_cast<event_t>(pipe.FetchEventID(HardEvent::MTE3_S));
 
     for (uint32_t p = coreIdx; p < numPairs; p += usedCores) {
         uint32_t b = p / K;
@@ -128,6 +130,8 @@ extern "C" __global__ __aicore__ void fused_dequant_swiglu_dyn_quant(
         PipeBarrier<PIPE_V>();
         Mul(gF32, gF32, gSc, I);
         Mul(uF32, uF32, uSc, I);
+        SetFlag<HardEvent::V_MTE2>(evVMte2);
+        WaitFlag<HardEvent::V_MTE2>(evVMte2);
         PipeBarrier<PIPE_V>();
         Muls(gF32, gF32, xScVal, I);
         Muls(uF32, uF32, xScVal, I);
@@ -181,5 +185,7 @@ extern "C" __global__ __aicore__ void fused_dequant_swiglu_dyn_quant(
 
         SetFlag<HardEvent::MTE3_V>(evMte3V);
         WaitFlag<HardEvent::MTE3_V>(evMte3V);
+        SetFlag<HardEvent::MTE3_S>(evMte3S);
+        WaitFlag<HardEvent::MTE3_S>(evMte3S);
     }
 }

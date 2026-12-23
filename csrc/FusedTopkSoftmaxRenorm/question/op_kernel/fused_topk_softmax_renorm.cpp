@@ -61,11 +61,13 @@ extern "C" __global__ __aicore__ void fused_topk_softmax_renorm(
     LocalTensor<int64_t> outIdx = outIdxBuf.Get<int64_t>();
 
     event_t evMte2V = static_cast<event_t>(pipe.FetchEventID(HardEvent::MTE2_V));
+    event_t evVMte2 = static_cast<event_t>(pipe.FetchEventID(HardEvent::V_MTE2));
     event_t evVS = static_cast<event_t>(pipe.FetchEventID(HardEvent::V_S));
     event_t evSV = static_cast<event_t>(pipe.FetchEventID(HardEvent::S_V));
     event_t evVMte3 = static_cast<event_t>(pipe.FetchEventID(HardEvent::V_MTE3));
     event_t evSMte3 = static_cast<event_t>(pipe.FetchEventID(HardEvent::S_MTE3));
     event_t evMte3V = static_cast<event_t>(pipe.FetchEventID(HardEvent::MTE3_V));
+    event_t evMte3S = static_cast<event_t>(pipe.FetchEventID(HardEvent::MTE3_S));
 
     for (uint32_t tok = coreIdx; tok < numTokens; tok += usedCores) {
         // 1. Load router_logits[tok, 0:E] (256B aligned for E=128) -> FP32
@@ -74,6 +76,8 @@ extern "C" __global__ __aicore__ void fused_topk_softmax_renorm(
         WaitFlag<HardEvent::MTE2_V>(evMte2V);
 
         Cast(xF32, inBf, RoundMode::CAST_NONE, E);
+        SetFlag<HardEvent::V_MTE2>(evVMte2);
+        WaitFlag<HardEvent::V_MTE2>(evVMte2);
         PipeBarrier<PIPE_V>();
 
         // 2. Numerically stable Softmax in FP32 UB
@@ -142,5 +146,7 @@ extern "C" __global__ __aicore__ void fused_topk_softmax_renorm(
 
         SetFlag<HardEvent::MTE3_V>(evMte3V);
         WaitFlag<HardEvent::MTE3_V>(evMte3V);
+        SetFlag<HardEvent::MTE3_S>(evMte3S);
+        WaitFlag<HardEvent::MTE3_S>(evMte3S);
     }
 }

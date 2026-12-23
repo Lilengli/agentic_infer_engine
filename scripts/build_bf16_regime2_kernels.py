@@ -200,6 +200,49 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
             flush=True,
         )
 
+    # 3. P0 Sync Regression Stress Test: B=64 (> 48 AIV cores!) multi-iteration check
+    #    for FusedTopkSoftmaxRenorm & FusedDequantSwigluDynQuant (verifies MTE3_S + V_MTE2 barriers!)
+    fused_router = get_kernel("fused_topk_softmax_renorm")
+    deq_swi_q = get_kernel("fused_dequant_swiglu_dyn_quant")
+    if fused_router is not None:
+        torch.manual_seed(6401)
+        lg64 = (torch.randn((64, E), dtype=torch.float32, device=dev) * 1.5).to(dtype).contiguous()
+        for trial in range(5):
+            tw_f, ti_f = fused_router(lg64, K)
+            torch.npu.synchronize(dev)
+            ref_p = F.softmax(lg64.float(), dim=-1)
+            ref_w, ref_i = torch.topk(ref_p, K, dim=-1)
+            ref_w = (ref_w / (ref_w.sum(dim=-1, keepdim=True) + 1e-12)).to(dtype)
+            idx_ok = torch.equal(torch.sort(ti_f, dim=-1).values, torch.sort(ref_i, dim=-1).values)
+            w_err = (torch.sort(tw_f.float(), dim=-1).values - torch.sort(ref_w.float(), dim=-1).values).abs().max().item()
+            assert idx_ok and w_err < 2e-2, f"FusedTopkSoftmaxRenorm B=64 failed trial {trial}: idx_ok={idx_ok}, w_err={w_err}"
+        print("[check] P0 Sync Fix: FusedTopkSoftmaxRenorm B=64 (>48 AIV cores, 5 trials): PASS", flush=True)
+
+    if deq_swi_q is not None:
+        torch.manual_seed(6402)
+        p_cnt = 64 * K  # 512 pairs -> ~11 iterations per AIV core!
+        gu_i32 = torch.randint(-4000, 4000, (p_cnt, 2 * I), dtype=torch.int32, device=dev)
+        xsc_p = torch.rand((p_cnt,), dtype=torch.float32, device=dev) * 0.02 + 0.001
+        wsc_e = torch.rand((E, 2 * I), dtype=torch.float32, device=dev) * 0.02 + 0.001
+        exp_p = torch.randint(0, E, (p_cnt,), dtype=torch.int64, device=dev)
+        act_i8, act_sc = deq_swi_q(gu_i32, xsc_p, wsc_e, exp_p)
+        torch.npu.synchronize(dev)
+        # Reference dequant + SwiGLU + dyn_quant
+        ws_sel = wsc_e.index_select(0, exp_p)
+        gu_f = gu_i32.float() * xsc_p.unsqueeze(-1) * ws_sel
+        g_ref, u_ref = gu_f.chunk(2, dim=-1)
+        y_ref = F.silu(g_ref) * u_ref
+        sc_ref = (y_ref.abs().amax(dim=-1) / 127.0).clamp(min=1e-12)
+        sc_rel = ((act_sc - sc_ref).abs() / sc_ref.clamp(min=1e-6)).max().item()
+        y_deq = act_i8.float() * act_sc.unsqueeze(-1)
+        l2_e = ((y_deq - y_ref).norm() / y_ref.norm().clamp(min=1e-6)).item()
+        assert sc_rel < 2e-2 and l2_e < 2e-2, f"FusedDequantSwigluDynQuant P=512 failed: sc_rel={sc_rel}, l2={l2_e}"
+        print(
+            f"[check] P0 Sync Fix: FusedDequantSwigluDynQuant P=512 (~11 iters/core): PASS "
+            f"(sc_rel={sc_rel:.2e}, L2={l2_e:.2e})",
+            flush=True,
+        )
+
     print("\n[PASS] ALL 14 Custom Ascend C Kernels (Stage-2/3/4/5 BF16+W8A8) verified in ACLGraph!", flush=True)
     return 0
 
@@ -214,6 +257,13 @@ def main() -> int:
     p.add_argument("--work-dir", type=Path, default=Path("/tmp/musmith_ops_build"))
     p.add_argument("--skip-compile", action="store_true")
     p.add_argument("--rebuild-all", action="store_true", help="Recompile all 14 ops (default: only 3 new Stage-5 BF16 ops)")
+    p.add_argument(
+        "--rebuild-ops",
+        type=str,
+        nargs="+",
+        default=None,
+        help="Recompile ONLY the specified op names (e.g. FusedTopkSoftmaxRenorm FusedDequantSwigluDynQuant)",
+    )
     p.add_argument("--device", type=int, default=0)
     p.add_argument("--worker", action="store_true")
     p.add_argument("--manifest", type=str, default="")
@@ -250,18 +300,23 @@ def main() -> int:
     from framework.batch_compile import batch_compile
     from framework.task_object import TaskObject
 
+    rebuild_set = set(args.rebuild_ops) if args.rebuild_ops else STAGE5_ONLY_OPS
     compile_list = []
     task_map = {}
     for op_name, _ in ALL_14_OPS:
         src_task = ROOT / "csrc" / op_name
         dst_task = args.work_dir / "tasks" / "level2" / "Fusion" / op_name
         need_compile = (not args.skip_compile) and (
-            args.rebuild_all or (op_name in STAGE5_ONLY_OPS) or (not dst_task.exists())
+            args.rebuild_all or (op_name in rebuild_set) or (not dst_task.exists())
         )
         if need_compile:
             if dst_task.exists():
                 shutil.rmtree(dst_task)
             shutil.copytree(src_task, dst_task)
+            # Clear previous compiled run dir for this op so NPUKernelBench recompiles cleanly
+            run_op_dir = args.work_dir / "runs" / "msopgen" / "lvl2" / "Fusion" / op_name
+            if run_op_dir.exists():
+                shutil.rmtree(run_op_dir)
         t = TaskObject(str(dst_task.resolve()), sample_id=0)
         if need_compile:
             compile_list.append(t)
