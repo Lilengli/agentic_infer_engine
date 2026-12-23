@@ -89,11 +89,28 @@ def apply_rotary_pos_emb(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply standard NeoX-style RoPE on BNSD tensors [B, N, S, D] (uses fused CANN rotary_mul on NPU)."""
-    if HAS_TORCH_NPU and q.device.type == "npu" and hasattr(torch_npu, "npu_rotary_mul"):
-        return torch_npu.npu_rotary_mul(q, cos, sin), torch_npu.npu_rotary_mul(k, cos, sin)
-    q_embed = (q * cos) + (_rotate_half(q) * sin)
-    k_embed = (k * cos) + (_rotate_half(k) * sin)
+    """Apply standard NeoX-style RoPE on BNSD tensors [B, N, S, D].
+
+    Uses fused CANN `npu_rotary_mul` when B*N <= 128; automatically falls back to exact vector
+    RoPE when B*N > 128 to avoid CANN `aclnnRotaryPositionEmbeddingV2` `DoRotateHalfTiling`
+    EZ1008 failure on large BNSD batch*head products (e.g., B>=8 with N=32 on TP=1)!
+    """
+    use_npu_rotary = (
+        HAS_TORCH_NPU
+        and q.device.type == "npu"
+        and hasattr(torch_npu, "npu_rotary_mul")
+        and (q.shape[-1] % 16 == 0)
+    )
+    if use_npu_rotary and (q.shape[0] * q.shape[1] <= 128):
+        q_embed = torch_npu.npu_rotary_mul(q, cos, sin)
+    else:
+        q_embed = (q * cos) + (_rotate_half(q) * sin)
+
+    if use_npu_rotary and (k.shape[0] * k.shape[1] <= 128):
+        k_embed = torch_npu.npu_rotary_mul(k, cos, sin)
+    else:
+        k_embed = (k * cos) + (_rotate_half(k) * sin)
+
     return q_embed, k_embed
 
 
