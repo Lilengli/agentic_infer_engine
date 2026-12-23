@@ -72,12 +72,13 @@ def main() -> int:
     parser.add_argument("--max-slots", type=int, default=48, help="Max KV slots per DP replica (4x48=192)")
     parser.add_argument("--max-graph-batch", type=int, default=32, help="Max ACLGraph bucket per replica (4x32=128)")
     parser.add_argument("--max-seq-len", type=int, default=1536, help="128-aligned KV buffer length")
-    parser.add_argument("--chunk-size", type=int, default=512)
+    parser.add_argument("--chunk-size", type=int, default=1024)
+    parser.add_argument("--prefill-token-budget", type=int, default=2048, help="Max ragged batched prefill tokens/step")
     parser.add_argument("--max-buckets", type=int, default=7, help="Ascend 910B Stream budget <= 7")
     parser.add_argument("--bucket-anchors", type=int, nargs="+", default=[1, 4, 8])
     parser.add_argument("--buckets", type=int, nargs="+", default=None, help="Optional manual bucket list override for ablation")
     parser.add_argument("--target-local-b", type=float, default=16.0)
-    parser.add_argument("--moe-crossover-t", type=int, default=12)
+    parser.add_argument("--moe-crossover-t", type=int, default=16)
     parser.add_argument("--no-aclgraph", action="store_true")
     parser.add_argument("--skip-sanity", action="store_true")
     args = parser.parse_args()
@@ -90,6 +91,7 @@ def main() -> int:
         max_graph_batch=args.max_graph_batch,
         max_seq_len=args.max_seq_len,
         chunk_size=args.chunk_size,
+        prefill_token_budget=args.prefill_token_budget,
         buckets=args.buckets,
         max_buckets=args.max_buckets,
         bucket_anchors=args.bucket_anchors,

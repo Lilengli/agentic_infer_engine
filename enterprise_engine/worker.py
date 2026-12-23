@@ -303,12 +303,13 @@ class EnterpriseReplicaWorker:
         max_slots: int = 48,
         max_graph_batch: int = 32,
         max_seq_len: int = 1536,
-        chunk_size: int = 512,
+        chunk_size: int = 1024,
+        prefill_token_budget: int = 2048,
         buckets: Optional[Sequence[int]] = None,
         max_buckets: int = 7,
         bucket_anchors: Sequence[int] = (1, 4, 8),
         target_mean_local_b: float = 16.0,
-        moe_crossover_t: int = 12,
+        moe_crossover_t: int = 16,
         use_aclgraph: bool = True,
         attn_backend: str = "auto",
         eos_token_id: int = 151645,
@@ -327,6 +328,7 @@ class EnterpriseReplicaWorker:
         self.max_seq_len = max_seq_len
         self.scratch_pos = max_seq_len - 1
         self.chunk_size = chunk_size
+        self.prefill_token_budget = max(chunk_size, int(prefill_token_budget))
         self.moe_crossover_t = moe_crossover_t
         self.attn_backend = attn_backend
         self.eos_token_id = eos_token_id
@@ -407,12 +409,13 @@ class EnterpriseReplicaWorker:
         max_slots: int = 48,
         max_graph_batch: int = 32,
         max_seq_len: int = 1536,
-        chunk_size: int = 512,
+        chunk_size: int = 1024,
+        prefill_token_budget: int = 2048,
         buckets: Optional[Sequence[int]] = None,
         max_buckets: int = 7,
         bucket_anchors: Sequence[int] = (1, 4, 8),
         target_mean_local_b: float = 16.0,
-        moe_crossover_t: int = 12,
+        moe_crossover_t: int = 16,
         use_aclgraph: bool = True,
         manifest_path: Optional[str] = None,
         verbose: bool = True,
@@ -455,6 +458,7 @@ class EnterpriseReplicaWorker:
             max_graph_batch=max_graph_batch,
             max_seq_len=max_seq_len,
             chunk_size=chunk_size,
+            prefill_token_budget=prefill_token_budget,
             buckets=buckets,
             max_buckets=max_buckets,
             bucket_anchors=bucket_anchors,
@@ -535,6 +539,130 @@ class EnterpriseReplicaWorker:
         if return_logits:
             return self.model._lm_head_full_logits(last_hidden)
         return self.model._lm_head_greedy(last_hidden)
+
+    @torch.inference_mode()
+    def forward_batched_chunk_prefill(
+        self,
+        batch_items: Sequence[tuple[int, int, List[int], bool]],
+        return_logits: bool = False,
+    ) -> Optional[torch.Tensor]:
+        """Stage-4C Ragged Batched Chunked Prefill (vLLM V1 / Sarathi-Serve style token packing).
+
+        Packs multiple pending prefill chunks (with arbitrary heterogeneous lengths & start_pos)
+        into ONE flat `[T_total, H]` forward so all 48 layers of QKV / O-Proj / W8A8 MoE weights
+        (~30 GB) are read from HBM ONCE across all packed chunks (up to 4x faster Prefill!).
+
+        Args:
+            batch_items: list of (slot_id, start_pos, chunk_token_ids, is_last_chunk).
+        Returns:
+            Greedy next tokens `[num_finishing]` (or full logits `[num_finishing, V]`) for items
+            with `is_last_chunk == True` in order, or None if no item finished its prompt.
+        """
+        if len(batch_items) == 1:
+            slot_id, start_pos, tok_ids, is_last = batch_items[0]
+            chunk_t = torch.tensor([tok_ids], dtype=torch.long, device=self.device)
+            return self.forward_chunk_prefill(
+                chunk_t,
+                slot_id=slot_id,
+                start_pos=start_pos,
+                compute_next_token=is_last,
+                return_logits=return_logits,
+            )
+
+        flat_ids_list: List[int] = []
+        flat_pos_list: List[int] = []
+        slices: List[tuple[int, int, int, int]] = []  # (slot_id, start_pos, off, length)
+        last_indices: List[int] = []
+
+        off = 0
+        for slot_id, start_pos, tok_ids, is_last in batch_items:
+            s_i = len(tok_ids)
+            flat_ids_list.extend(tok_ids)
+            flat_pos_list.extend(range(start_pos, start_pos + s_i))
+            slices.append((slot_id, start_pos, off, s_i))
+            if is_last:
+                last_indices.append(off + s_i - 1)
+            off += s_i
+
+        t_total = off
+        flat_ids = torch.tensor(flat_ids_list, dtype=torch.long, device=self.device)
+        flat_pos = torch.tensor(flat_pos_list, dtype=torch.long, device=self.device)
+
+        hidden = F.embedding(flat_ids, self.model.embed_tokens)  # [T_total, H]
+        residual: Optional[torch.Tensor] = None
+
+        # Precompute per-token absolute RoPE cos/sin ONCE for all 48 layers -> [1, 1, T_total, D]
+        cos_flat = self.model.rotary.cos_cache.index_select(0, flat_pos).unsqueeze(0).unsqueeze(0)
+        sin_flat = self.model.rotary.sin_cache.index_select(0, flat_pos).unsqueeze(0).unsqueeze(0)
+
+        for layer in self.model.layers:
+            normed, residual = fused_add_rms_norm(
+                hidden, residual, layer.input_layernorm_weight, layer.eps
+            )
+            # Single batched QKV projection across ALL packed chunks!
+            qkv = layer._proj_qkv(normed)  # [T_total, q_dim + 2*kv_dim]
+            q, k, v = torch.split(
+                qkv, [layer.q_local_dim, layer.kv_local_dim, layer.kv_local_dim], dim=-1
+            )
+
+            # Single batched QK-RMSNorm + single batched RoPE across all T_total tokens!
+            q = rms_norm(
+                q.view(t_total, layer.local_q_heads, layer.head_dim),
+                layer.q_norm_weight,
+                layer.eps,
+            ).transpose(0, 1).unsqueeze(0)  # [1, Nq, T_total, D]
+            k = rms_norm(
+                k.view(t_total, layer.local_kv_heads, layer.head_dim),
+                layer.k_norm_weight,
+                layer.eps,
+            ).transpose(0, 1).unsqueeze(0)  # [1, Nkv, T_total, D]
+            v = v.view(t_total, layer.local_kv_heads, layer.head_dim).transpose(0, 1).unsqueeze(0)
+
+            q, k = apply_rotary_pos_emb(q, k, cos_flat, sin_flat)
+
+            # Per-request KV write & exact causal chunk attention
+            attn_parts: List[torch.Tensor] = []
+            for slot_id, start_pos, s_off, s_len in slices:
+                q_i = q[:, :, s_off : s_off + s_len, :].contiguous()
+                k_i = k[:, :, s_off : s_off + s_len, :]
+                v_i = v[:, :, s_off : s_off + s_len, :]
+                k_full, v_full = self.kv_pool.write_chunk_prefill(
+                    layer.layer_idx, slot_id, k_i, v_i, start_pos=start_pos
+                )
+                out_i = _chunked_prefill_attention(
+                    q_i,
+                    k_full,
+                    v_full,
+                    start_pos=start_pos,
+                    num_q_heads=layer.local_q_heads,
+                    num_kv_heads=layer.local_kv_heads,
+                    head_dim=layer.head_dim,
+                    backend=self.attn_backend,
+                )  # [1, Nq, s_len, D]
+                attn_parts.append(
+                    out_i.squeeze(0).transpose(0, 1).contiguous().view(s_len, layer.q_local_dim)
+                )
+
+            attn_out_flat = torch.cat(attn_parts, dim=0)  # [T_total, q_local_dim]
+            # Single batched O-Proj + Post-Attn RMSNorm + W8A8 MoE across ALL T_total tokens!
+            attn_out_flat = layer._proj_o(attn_out_flat)
+            normed_moe, residual = fused_add_rms_norm(
+                attn_out_flat, residual, layer.post_attention_layernorm_weight, layer.eps
+            )
+            hidden = _forward_moe_regime2(layer.moe, normed_moe, self.moe_crossover_t)
+
+        if not last_indices:
+            return None
+
+        idx_t = torch.tensor(last_indices, dtype=torch.long, device=self.device)
+        last_h = hidden.index_select(0, idx_t)
+        last_res = residual.index_select(0, idx_t) if residual is not None else None
+        last_normed, _ = fused_add_rms_norm(
+            last_h, last_res, self.model.norm_weight, self.cfg.rms_norm_eps
+        )
+        if return_logits:
+            return self.model._lm_head_full_logits(last_normed)
+        return self.model._lm_head_greedy(last_normed)
 
     @torch.inference_mode()
     def forward_decode_varpos(
@@ -781,42 +909,61 @@ class EnterpriseReplicaWorker:
             )
         )
 
-    def _run_one_prefill_chunk(self) -> None:
-        req = self.prefilling_queue[0]
-        prompt_len = len(req.prompt_ids)
-        start_pos = req.prefill_offset
-        end_pos = min(prompt_len, start_pos + self.chunk_size)
-        is_last_chunk = (end_pos == prompt_len)
+    def _run_batched_prefill_step(self) -> None:
+        """Pack pending prefill chunks up to `prefill_token_budget` into ONE ragged forward."""
+        if not self.prefilling_queue:
+            return
 
-        chunk_ids = torch.tensor(
-            [req.prompt_ids[start_pos:end_pos]], dtype=torch.long, device=self.device
-        )
-        next_tok = self.forward_chunk_prefill(
-            chunk_ids,
-            slot_id=req.slot_id,
-            start_pos=start_pos,
-            compute_next_token=is_last_chunk,
-        )
-        self.stats_prefill_chunks += 1
-        req.prefill_offset = end_pos
-        self.kv_pool.seq_lens[req.slot_id] = end_pos
+        budget_left = self.prefill_token_budget
+        batch_items: List[tuple[int, int, List[int], bool]] = []
+        scheduled_reqs: List[tuple[EnterpriseRequest, int, bool]] = []
+        remaining_queue: deque[EnterpriseRequest] = deque()
 
-        if is_last_chunk:
-            self.prefilling_queue.popleft()
-            tok_id = int(next_tok.item())
-            now = time.perf_counter()
-            req.first_token_time = now
-            req.generated_ids.append(tok_id)
-            req.token_timestamps.append(now)
-            self._init_slot_mask_after_prefill(req.slot_id, prompt_len)
+        while self.prefilling_queue:
+            req = self.prefilling_queue.popleft()
+            if budget_left <= 0:
+                remaining_queue.append(req)
+                continue
 
-            done = (len(req.generated_ids) >= req.max_new_tokens) or (
-                not req.ignore_eos and tok_id == self.eos_token_id
-            )
-            if done:
-                self._finish_request(req, now)
-            else:
-                self.decoding_slots[req.slot_id] = req
+            prompt_len = len(req.prompt_ids)
+            start_pos = req.prefill_offset
+            take = min(prompt_len - start_pos, self.chunk_size, budget_left)
+            end_pos = start_pos + take
+            is_last_chunk = (end_pos == prompt_len)
+
+            batch_items.append((req.slot_id, start_pos, req.prompt_ids[start_pos:end_pos], is_last_chunk))
+            scheduled_reqs.append((req, end_pos, is_last_chunk))
+            budget_left -= take
+
+            if not is_last_chunk:
+                remaining_queue.append(req)
+
+        self.prefilling_queue = remaining_queue
+
+        next_toks = self.forward_batched_chunk_prefill(batch_items, return_logits=False)
+        next_tok_list = next_toks.tolist() if next_toks is not None else []
+        now = time.perf_counter()
+
+        self.stats_prefill_chunks += len(batch_items)
+        tok_cursor = 0
+        for req, end_pos, is_last_chunk in scheduled_reqs:
+            req.prefill_offset = end_pos
+            self.kv_pool.seq_lens[req.slot_id] = end_pos
+            if is_last_chunk:
+                tok_id = int(next_tok_list[tok_cursor])
+                tok_cursor += 1
+                req.first_token_time = now
+                req.generated_ids.append(tok_id)
+                req.token_timestamps.append(now)
+                self._init_slot_mask_after_prefill(req.slot_id, len(req.prompt_ids))
+
+                done = (len(req.generated_ids) >= req.max_new_tokens) or (
+                    not req.ignore_eos and tok_id == self.eos_token_id
+                )
+                if done:
+                    self._finish_request(req, now)
+                else:
+                    self.decoding_slots[req.slot_id] = req
 
     def _run_one_decode_step(self) -> None:
         if not self.decoding_slots:
@@ -894,7 +1041,7 @@ class EnterpriseReplicaWorker:
 
         chunks_done = 0
         while self.prefilling_queue and chunks_done < self.chunks_per_decode:
-            self._run_one_prefill_chunk()
+            self._run_batched_prefill_step()
             chunks_done += 1
             # Re-admit immediately if a 1-token request finished
             self._admit_waiting()

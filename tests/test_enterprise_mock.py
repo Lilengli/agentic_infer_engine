@@ -136,6 +136,59 @@ def test_chunked_prefill_exact_parity() -> None:
     print(f"[PASS] test_chunked_prefill_exact_parity: max_logit_diff={max_diff:.2e}")
 
 
+def test_ragged_batched_chunked_prefill_parity() -> None:
+    """Verify Stage-4C ragged batched chunked prefill matches single-request unchunked prefill identically."""
+    model, cfg = _make_tiny_w8a8_model(max_seq_len=64)
+    w_ref = EnterpriseReplicaWorker(
+        model, cfg, max_slots=4, max_seq_len=64, chunk_size=64, prefill_token_budget=64,
+        buckets=[1, 2, 4], use_aclgraph=False,
+    )
+    w_bat = EnterpriseReplicaWorker(
+        model, cfg, max_slots=4, max_seq_len=64, chunk_size=5, prefill_token_budget=12,
+        buckets=[1, 2, 4], use_aclgraph=False,
+    )
+
+    p0 = [3, 17, 42, 9, 88]                          # len=5 (1 full chunk)
+    p1 = [7, 18, 29, 40, 51, 62, 73, 84, 95, 106, 117]  # len=11 (5 + 5 + 1 across 3 ragged steps!)
+    p2 = [11, 22, 33, 44, 55, 66, 77]                # len=7 (5 + 2)
+
+    ref_logits = []
+    for slot, p in enumerate((p0, p1, p2)):
+        lg = w_ref.forward_chunk_prefill(
+            torch.tensor([p], dtype=torch.long), slot_id=slot, start_pos=0,
+            compute_next_token=True, return_logits=True,
+        )
+        ref_logits.append(lg)
+
+    # Step 1: pack p0[0:5] (last) + p1[0:5] (mid) + p2[0:2] (mid) -> heterogeneous ragged batch!
+    lg_step1 = w_bat.forward_batched_chunk_prefill(
+        [(0, 0, p0, True), (1, 0, p1[:5], False), (2, 0, p2[:2], False)],
+        return_logits=True,
+    )
+    assert lg_step1 is not None and lg_step1.shape[0] == 1
+
+    # Step 2: pack p1[5:10] (mid) + p2[2:7] (last, start_pos=2!)
+    lg_step2 = w_bat.forward_batched_chunk_prefill(
+        [(1, 5, p1[5:10], False), (2, 2, p2[2:], True)],
+        return_logits=True,
+    )
+    assert lg_step2 is not None and lg_step2.shape[0] == 1
+
+    # Step 3: finish p1[10:11] (last, start_pos=10)
+    lg_step3 = w_bat.forward_batched_chunk_prefill(
+        [(1, 10, p1[10:], True)],
+        return_logits=True,
+    )
+    assert lg_step3 is not None and lg_step3.shape[0] == 1
+
+    d0 = (lg_step1[0] - ref_logits[0][0]).abs().max().item()
+    d1 = (lg_step3[0] - ref_logits[1][0]).abs().max().item()
+    d2 = (lg_step2[0] - ref_logits[2][0]).abs().max().item()
+    max_d = max(d0, d1, d2)
+    assert max_d < 1e-4, f"Ragged batched prefill logit diff too large: {d0}, {d1}, {d2}"
+    print(f"[PASS] test_ragged_batched_chunked_prefill_parity: max_logit_diff={max_d:.2e}")
+
+
 def test_heterogeneous_continuous_batching_parity() -> None:
     model, cfg = _make_tiny_w8a8_model(max_seq_len=64)
 
@@ -159,13 +212,14 @@ def test_heterogeneous_continuous_batching_parity() -> None:
         assert len(res) == 1
         ref_outputs[rid] = res[0].generated_ids
 
-    # 2. Interleaved Chunked Prefill (chunk=4) + Heterogeneous Continuous Batching (max_slots=3, buckets=[1,2,3])
+    # 2. Interleaved Ragged Batched Chunked Prefill (chunk=4, budget=10) + Heterogeneous CB Decode
     cb_worker = EnterpriseReplicaWorker(
         model,
         cfg,
         max_slots=3,
         max_seq_len=64,
         chunk_size=4,
+        prefill_token_budget=10,
         buckets=[1, 2, 3],
         use_aclgraph=False,
         chunks_per_decode=1,
@@ -219,5 +273,6 @@ def test_heterogeneous_continuous_batching_parity() -> None:
 if __name__ == "__main__":
     test_bucket_planner()
     test_chunked_prefill_exact_parity()
+    test_ragged_batched_chunked_prefill_parity()
     test_heterogeneous_continuous_batching_parity()
     print("\nALL ENTERPRISE ENGINE CPU TESTS PASSED!")

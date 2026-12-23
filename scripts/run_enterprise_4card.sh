@@ -39,6 +39,7 @@ python3 enterprise_engine/bench_enterprise_4card.py \
   --max-slots "${MAX_SLOTS:-48}" \
   --max-graph-batch "${MAX_GRAPH_BATCH:-32}" \
   --max-seq-len "${MAX_SEQ_LEN:-1536}" \
-  --chunk-size "${CHUNK_SIZE:-512}" \
+  --chunk-size "${CHUNK_SIZE:-1024}" \
+  --prefill-token-budget "${PREFILL_TOKEN_BUDGET:-2048}" \
   --max-buckets "${MAX_BUCKETS:-7}" \
   --moe-crossover-t "${MOE_CROSSOVER_T:-16}"
