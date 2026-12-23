@@ -13,6 +13,9 @@ _CUSTOM_KERNELS: Dict[str, Callable] = {}
 _LOADED = False
 
 
+_SLOT_CHARS = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
 def _load_unique_opapi(opapi_path: str, slot_idx: int) -> None:
     """Load libcust_opapi.so with a unique DT_SONAME so glibc RTLD_GLOBAL exposes all custom aclnn* ops."""
     src_p = Path(opapi_path)
@@ -21,7 +24,8 @@ def _load_unique_opapi(opapi_path: str, slot_idx: int) -> None:
     if slot_idx == 0:
         ctypes.CDLL(str(src_p), mode=ctypes.RTLD_GLOBAL)
         return
-    tag = f"libcust_opap{slot_idx}.so".encode("ascii")
+    assert slot_idx < len(_SLOT_CHARS), f"Too many custom ops ({slot_idx}) for 1-char SONAME suffix"
+    tag = f"libcust_opap{_SLOT_CHARS[slot_idx]}.so".encode("ascii")
     assert len(tag) == len(b"libcust_opapi.so")
     patched_p = src_p.parent / tag.decode("ascii")
     if not patched_p.is_file():

@@ -41,4 +41,4 @@ python3 enterprise_engine/bench_enterprise_4card.py \
   --max-seq-len "${MAX_SEQ_LEN:-1536}" \
   --chunk-size "${CHUNK_SIZE:-512}" \
   --max-buckets "${MAX_BUCKETS:-7}" \
-  --moe-crossover-t "${MOE_CROSSOVER_T:-12}"
+  --moe-crossover-t "${MOE_CROSSOVER_T:-16}"

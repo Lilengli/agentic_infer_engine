@@ -33,6 +33,7 @@ from musmith_npu.config import Qwen3MoEConfig
 from musmith_npu.dist_utils import DistContext
 from musmith_npu.kernels import get_kernel, load_custom_kernels
 from musmith_npu.model import Qwen3MoEModel
+from musmith_npu.moe import dynamic_quant_per_token
 from musmith_npu.weights import load_qwen3_moe_weights
 
 from .bucket_planner import (
@@ -202,16 +203,41 @@ def _route_regime2(moe, x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     return topk_weights.to(x_2d.dtype), topk_indices
 
 
+def _forward_compact_grouped_moe_w8a8(
+    moe,
+    x_2d: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_indices: torch.Tensor,
+) -> torch.Tensor:
+    """Stage-4B Regime-II Specialized Compact Grouped W8A8 MoE (zero empty experts + M<=16 Cube reuse!)."""
+    grp_op = get_kernel("fused_moe_compact_group_int8")
+    grp_gemm = get_kernel("compact_grouped_cube_gemm_int8")
+    deq_swi_q = get_kernel("fused_dequant_swiglu_dyn_quant")
+    grp_wsum = get_kernel("fused_dequant_gather_weighted_sum")
+
+    x_q, x_sc = dynamic_quant_per_token(x_2d)
+    x_g, xsc_g, exp_g, inv_perm, act_exp, act_st, act_cnt, num_act = grp_op(
+        x_q, x_sc, topk_indices, moe.num_experts
+    )
+    gu_i32 = grp_gemm(x_g, moe.w_gate_up_i8, act_exp, act_st, act_cnt, num_act)
+    act_i8, act_sc = deq_swi_q(gu_i32, xsc_g, moe.w_gate_up_scale, exp_g)
+    dn_i32 = grp_gemm(act_i8, moe.w_down_i8, act_exp, act_st, act_cnt, num_act)
+    return grp_wsum(dn_i32, act_sc, moe.w_down_scale, topk_indices, topk_weights, inv_perm)
+
+
 def _forward_moe_regime2(
     moe,
     x: torch.Tensor,
     crossover_t: int,
+    grouped_min_t: int = 5,
+    grouped_max_t: int = 48,
 ) -> torch.Tensor:
-    """Crossover-aware Regime-II MoE dispatcher (zero HCCL for TP=1).
+    """3-Tier Roofline-Specialized MoE Dispatcher (zero HCCL for TP=1):
 
-    Routes:
-      - T <= crossover_t (low-concurrency decode): Custom Pure-AIC IndexedCubeGemvInt8 + Fused AIV Dequant
-      - T >  crossover_t (high-batch decode / chunked prefill): CANN Token-Grouped W8A8 npu_grouped_matmul
+      1. Regime I  (T <  grouped_min_t, e.g. B=1..4): Custom IndexedCubeGemvInt8 (zero grouping overhead)
+      2. Regime II (grouped_min_t <= T <= grouped_max_t, e.g. B=5..48): Custom CompactGroupedCubeGemmInt8
+         (strips empty experts + packs colliding tokens M<=16 into 1 Cube pass + L2 INT32 epilogues!)
+      3. Prefill   (T >  grouped_max_t, e.g. 512..2048): CANN Token-Grouped W8A8 npu_grouped_matmul
     """
     orig_shape = x.shape
     x_2d = x.reshape(-1, moe.hidden_size)
@@ -220,12 +246,20 @@ def _forward_moe_regime2(
 
     if moe.is_w8a8:
         if x_2d.device.type == "npu":
-            has_custom = (
+            has_grouped = (
+                get_kernel("fused_moe_compact_group_int8") is not None
+                and get_kernel("compact_grouped_cube_gemm_int8") is not None
+                and get_kernel("fused_dequant_swiglu_dyn_quant") is not None
+                and get_kernel("fused_dequant_gather_weighted_sum") is not None
+            )
+            has_gemv = (
                 get_kernel("indexed_cube_gemv_int8") is not None
                 and get_kernel("fused_dequant_swiglu_dyn_quant") is not None
                 and get_kernel("fused_dequant_weighted_sum") is not None
             )
-            if has_custom and num_tokens <= crossover_t:
+            if has_grouped and grouped_min_t <= num_tokens <= grouped_max_t:
+                out = _forward_compact_grouped_moe_w8a8(moe, x_2d, topk_weights, topk_indices)
+            elif has_gemv and num_tokens <= crossover_t:
                 out = moe._forward_indexed_cube_decode_w8a8(x_2d, topk_weights, topk_indices)
             else:
                 out = moe._forward_cube_gmm_w8a8(x_2d, topk_weights, topk_indices)
