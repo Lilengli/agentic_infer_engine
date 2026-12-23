@@ -1,0 +1,813 @@
+"""Regime-II Single-NPU Continuous-Batching & Chunked-Prefill Worker (Hybrid W8A8-MoE, TP=1).
+
+Designed as an autonomous zero-communication DP replica for 4x Ascend 910B2C enterprise serving:
+  1. Hybrid W8A8-MoE (INT8 experts ~29 GB + BF16 Attn/LMHead ~6 GB -> ~35 GB weights on 1x 64GB NPU,
+     leaving ~25-29 GB for KV cache and zero HCCL/RoCE cross-card latency).
+  2. True Continuous Batching with per-request independent sequence lengths & zero-copy KV slot reuse.
+  3. Chunked Prefill (default chunk_size=512) interleaved with Decode steps to eliminate HoL blocking.
+  4. Workload-Aware DP-Solved ACLGraph Bucketing (<= 7 graphs, honoring Ascend 910B EE1023 Stream limit).
+  5. Crossover-Aware Regime MoE Dispatch: automatically routes T <= crossover_t to our custom Pure-AIC
+     IndexedCubeGemvInt8 kernels, and T > crossover_t (high-batch decode / chunked prefill) to CANN
+     Token-Grouped W8A8 npu_grouped_matmul.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence
+
+import torch
+import torch.nn.functional as F
+
+from musmith_npu.attention import (
+    HAS_TORCH_NPU,
+    apply_rotary_pos_emb,
+    fused_add_rms_norm,
+    rms_norm,
+)
+from musmith_npu.config import Qwen3MoEConfig
+from musmith_npu.dist_utils import DistContext
+from musmith_npu.kernels import get_kernel, load_custom_kernels
+from musmith_npu.model import Qwen3MoEModel
+from musmith_npu.weights import load_qwen3_moe_weights
+
+from .bucket_planner import (
+    make_enterprise_concurrency_profile,
+    select_bucket,
+    solve_optimal_buckets,
+)
+from .kv_slot_pool import ContinuousKVSlotPool
+
+if HAS_TORCH_NPU:
+    import torch_npu
+else:
+    torch_npu = None
+
+
+@dataclass
+class EnterpriseRequest:
+    req_id: int
+    prompt_ids: List[int]
+    max_new_tokens: int
+    ignore_eos: bool = True
+    submit_time: float = 0.0
+
+    # Runtime scheduler state
+    slot_id: int = -1
+    prefill_offset: int = 0
+    generated_ids: List[int] = field(default_factory=list)
+    first_token_time: float = 0.0
+    finish_time: float = 0.0
+    token_timestamps: List[float] = field(default_factory=list)
+
+
+@dataclass
+class RequestResult:
+    req_id: int
+    replica_id: int
+    prompt_len: int
+    output_len: int
+    generated_ids: List[int]
+    ttft_ms: float
+    tpot_ms: float
+    itl_ms: List[float]
+    e2e_ms: float
+
+
+def _chunked_prefill_attention(
+    q: torch.Tensor,
+    k_full: torch.Tensor,
+    v_full: torch.Tensor,
+    start_pos: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    backend: str = "auto",
+) -> torch.Tensor:
+    """Exact causal attention for Chunked Prefill: q [B, Nq, S_q, D], k/v [B, Nkv, start_pos+S_q, D].
+
+    Query index i (0..S_q-1) sits at absolute position `start_pos + i` and attends to keys `j <= start_pos + i`.
+    """
+    scale = 1.0 / math.sqrt(head_dim)
+    s_q = q.shape[2]
+    s_kv = k_full.shape[2]
+
+    # True = masked out (upper triangle strictly above diagonal=start_pos)
+    mask_out = torch.triu(
+        torch.ones((s_q, s_kv), dtype=torch.bool, device=q.device),
+        diagonal=start_pos + 1,
+    )
+
+    if backend in ("auto", "pfa") and HAS_TORCH_NPU and q.device.type == "npu":
+        if hasattr(torch_npu, "npu_prompt_flash_attention"):
+            return torch_npu.npu_prompt_flash_attention(
+                q,
+                k_full,
+                v_full,
+                atten_mask=mask_out,
+                num_heads=num_q_heads,
+                num_key_value_heads=num_kv_heads,
+                input_layout="BNSD",
+                scale_value=scale,
+                sparse_mode=0,
+            )
+
+    # Exact PyTorch SDPA fallback (note: PyTorch bool attn_mask uses True = attend!)
+    if num_q_heads != num_kv_heads:
+        repeat = num_q_heads // num_kv_heads
+        k_exp = k_full.repeat_interleave(repeat, dim=1)
+        v_exp = v_full.repeat_interleave(repeat, dim=1)
+    else:
+        k_exp, v_exp = k_full, v_full
+
+    attend_mask = ~mask_out  # True = valid
+    return F.scaled_dot_product_attention(
+        q, k_exp, v_exp, attn_mask=attend_mask, scale=scale
+    )
+
+
+def _varpos_decode_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    kv_bool_mask: torch.Tensor,
+    kv_add_mask: Optional[torch.Tensor],
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    backend: str = "auto",
+) -> torch.Tensor:
+    """ACLGraph-safe variable-position decode attention for heterogeneous B_bkt requests.
+
+    Args:
+        q: [B_bkt, Nq, 1, D]
+        k_cache, v_cache: [B_bkt, Nkv, max_seq_len, D]
+        kv_bool_mask: [B_bkt, 1, 1, max_seq_len] bool (True = masked, False = valid)
+        kv_add_mask: [B_bkt, 1, 1, max_seq_len] float32 (CPU/SDPA fallback)
+    """
+    scale = 1.0 / math.sqrt(head_dim)
+
+    if backend in ("auto", "fia") and HAS_TORCH_NPU and q.device.type == "npu":
+        if hasattr(torch_npu, "npu_fused_infer_attention_score"):
+            out, _ = torch_npu.npu_fused_infer_attention_score(
+                q,
+                k_cache,
+                v_cache,
+                atten_mask=kv_bool_mask,
+                num_heads=num_q_heads,
+                num_key_value_heads=num_kv_heads,
+                input_layout="BNSD",
+                scale=scale,
+                sparse_mode=0,
+            )
+            return out
+
+    if num_q_heads != num_kv_heads:
+        repeat = num_q_heads // num_kv_heads
+        k_exp = k_cache.repeat_interleave(repeat, dim=1)
+        v_exp = v_cache.repeat_interleave(repeat, dim=1)
+    else:
+        k_exp, v_exp = k_cache, v_cache
+
+    scores = torch.matmul(q.float(), k_exp.float().transpose(-1, -2)) * scale
+    if kv_add_mask is not None:
+        scores = scores + kv_add_mask.float()
+    else:
+        scores = scores.masked_fill(kv_bool_mask, -1e4)
+    probs = torch.softmax(scores, dim=-1).to(q.dtype)
+    return torch.matmul(probs, v_exp)
+
+
+def _forward_moe_regime2(
+    moe,
+    x: torch.Tensor,
+    crossover_t: int,
+) -> torch.Tensor:
+    """Crossover-aware Regime-II MoE dispatcher (zero HCCL for TP=1).
+
+    Routes:
+      - T <= crossover_t (low-concurrency decode): Custom Pure-AIC IndexedCubeGemvInt8 + Fused AIV Dequant
+      - T >  crossover_t (high-batch decode / chunked prefill): CANN Token-Grouped W8A8 npu_grouped_matmul
+    """
+    orig_shape = x.shape
+    x_2d = x.reshape(-1, moe.hidden_size)
+    num_tokens = x_2d.shape[0]
+    topk_weights, topk_indices = moe._route(x_2d)
+
+    if moe.is_w8a8:
+        if x_2d.device.type == "npu":
+            has_custom = (
+                get_kernel("indexed_cube_gemv_int8") is not None
+                and get_kernel("fused_dequant_swiglu_dyn_quant") is not None
+                and get_kernel("fused_dequant_weighted_sum") is not None
+            )
+            if has_custom and num_tokens <= crossover_t:
+                out = moe._forward_indexed_cube_decode_w8a8(x_2d, topk_weights, topk_indices)
+            else:
+                out = moe._forward_cube_gmm_w8a8(x_2d, topk_weights, topk_indices)
+        else:
+            out = moe._forward_cpu_ref_w8a8(x_2d, topk_weights, topk_indices)
+    else:
+        if x_2d.device.type == "npu":
+            if (
+                get_kernel("indexed_cube_gemv") is not None
+                and x_2d.dtype == torch.bfloat16
+                and num_tokens <= crossover_t
+            ):
+                out = moe._forward_indexed_cube_decode_bf16(x_2d, topk_weights, topk_indices)
+            elif HAS_TORCH_NPU and hasattr(torch_npu, "npu_grouped_matmul"):
+                out = moe._forward_cube_gmm_bf16(x_2d, topk_weights, topk_indices)
+            else:
+                out = moe._forward_compact_bmm_bf16(x_2d, topk_weights, topk_indices)
+        else:
+            out = moe._forward_grouped_prefill_bf16(x_2d, topk_weights, topk_indices)
+
+    return out.view(orig_shape)
+
+
+@dataclass
+class _BucketGraphState:
+    bucket_size: int
+    token_ids: torch.Tensor
+    positions: torch.Tensor
+    out_tokens: torch.Tensor
+    graph: Optional[object] = None
+
+
+class EnterpriseReplicaWorker:
+    """Single-NPU TP=1 W8A8 Continuous-Batching + Chunked-Prefill Inference Worker."""
+
+    def __init__(
+        self,
+        model: Qwen3MoEModel,
+        cfg: Qwen3MoEConfig,
+        replica_id: int = 0,
+        max_slots: int = 24,
+        max_seq_len: int = 1536,
+        chunk_size: int = 512,
+        buckets: Optional[Sequence[int]] = None,
+        max_buckets: int = 7,
+        target_mean_local_b: float = 16.0,
+        moe_crossover_t: int = 12,
+        use_aclgraph: bool = True,
+        attn_backend: str = "auto",
+        eos_token_id: int = 151645,
+        chunks_per_decode: int = 1,
+    ) -> None:
+        self.model = model
+        self.cfg = cfg
+        self.replica_id = replica_id
+        self.device = model.ctx.device
+        self.dtype = model.dtype
+        self.max_slots = max_slots
+        self.max_seq_len = max_seq_len
+        # Reserve the final index (max_seq_len - 1) as an isolated dummy KV sink for inactive /
+        # mid-prefill slots inside padded ACLGraph buckets so their valid [0..max_seq_len-2] KV
+        # prefix is NEVER overwritten while max_seq_len stays 128-aligned for CANN FIA!
+        self.scratch_pos = max_seq_len - 1
+        self.chunk_size = chunk_size
+        self.moe_crossover_t = moe_crossover_t
+        self.attn_backend = attn_backend
+        self.eos_token_id = eos_token_id
+        self.chunks_per_decode = max(1, int(chunks_per_decode))
+        self.use_aclgraph = bool(use_aclgraph and HAS_TORCH_NPU and self.device.type == "npu")
+
+        # 1. Workload-Aware DP-Solved Buckets (<= 7 static ACLGraphs for Ascend 910B Stream budget!)
+        if buckets is not None:
+            self.buckets = sorted(set(int(b) for b in buckets if 1 <= int(b) <= max_slots))
+            if not self.buckets or self.buckets[-1] < max_slots:
+                self.buckets.append(max_slots)
+        else:
+            profile = make_enterprise_concurrency_profile(
+                target_mean_local_b=target_mean_local_b,
+                max_local_b=max_slots,
+                std=4.0,
+            )
+            self.buckets = solve_optimal_buckets(
+                profile, max_buckets=max_buckets, max_batch=max_slots, always_include=(1,)
+            )
+
+        # 2. Continuous Per-Request KV Slot Pool
+        self.kv_pool = ContinuousKVSlotPool(
+            num_layers=cfg.num_hidden_layers,
+            max_slots=max_slots,
+            local_kv_heads=cfg.num_key_value_heads,  # TP=1 owns all KV heads
+            max_seq_len=max_seq_len,
+            head_dim=cfg.head_dim,
+            dtype=self.dtype,
+            device=self.device,
+        )
+
+        # 3. Persistent Zero-Copy Per-Slot Attention Mask Buffers (shared across all bucket ACLGraphs!)
+        # True = masked, False = valid (CANN FIA convention). scratch_pos defaults to False so
+        # inactive/mid-prefill slots attend safely to the dummy sink without touching [0..scratch_pos-1].
+        self.slot_bool_mask = torch.ones(
+            (max_slots, 1, 1, max_seq_len), dtype=torch.bool, device=self.device
+        )
+        self.slot_bool_mask[:, :, :, self.scratch_pos] = False
+
+        self.slot_add_mask: Optional[torch.Tensor] = None
+        if not (HAS_TORCH_NPU and self.device.type == "npu"):
+            self.slot_add_mask = torch.full(
+                (max_slots, 1, 1, max_seq_len), -1e4, dtype=torch.float32, device=self.device
+            )
+            self.slot_add_mask[:, :, :, self.scratch_pos] = 0.0
+
+        # 4. Pre-allocated per-bucket static I/O buffers & ACLGraphs
+        self._bucket_states: Dict[int, _BucketGraphState] = {}
+
+        # 5. Continuous Batching Scheduler Queues
+        self.waiting_queue: deque[EnterpriseRequest] = deque()
+        self.prefilling_queue: deque[EnterpriseRequest] = deque()
+        self.decoding_slots: Dict[int, EnterpriseRequest] = {}
+        self.completed_results: List[RequestResult] = []
+
+        # Telemetry counters
+        self.stats_decode_steps = 0
+        self.stats_prefill_chunks = 0
+        self.stats_total_padded_slots = 0
+        self.stats_total_active_slots = 0
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_dir: str | Path,
+        replica_id: int = 0,
+        device_id: int = 0,
+        quant: str = "w8a8",
+        dtype: torch.dtype = torch.bfloat16,
+        max_slots: int = 24,
+        max_seq_len: int = 1536,
+        chunk_size: int = 512,
+        buckets: Optional[Sequence[int]] = None,
+        max_buckets: int = 7,
+        target_mean_local_b: float = 16.0,
+        moe_crossover_t: int = 12,
+        use_aclgraph: bool = True,
+        manifest_path: Optional[str] = None,
+        verbose: bool = True,
+    ) -> "EnterpriseReplicaWorker":
+        if HAS_TORCH_NPU:
+            torch.npu.set_device(device_id)
+            device = torch.device(f"npu:{device_id}")
+        else:
+            device = torch.device("cpu")
+
+        if manifest_path:
+            loaded = load_custom_kernels(manifest_path)
+            if verbose and replica_id == 0:
+                print(f"[DP{replica_id}] Loaded custom ops: {loaded}", flush=True)
+
+        cfg = Qwen3MoEConfig.from_pretrained(model_dir)
+        ctx = DistContext(
+            rank=0,
+            local_rank=device_id,
+            world_size=1,
+            device=device,
+            is_npu=(device.type == "npu"),
+        )
+        model = Qwen3MoEModel(
+            cfg=cfg,
+            ctx=ctx,
+            max_seq_len=max_seq_len,
+            dtype=dtype,
+            attn_backend="auto",
+            quant=quant,
+        )
+        load_qwen3_moe_weights(
+            model, model_dir, cfg, ctx, dtype=dtype, quant=quant, verbose=(verbose and replica_id == 0)
+        )
+        worker = cls(
+            model=model,
+            cfg=cfg,
+            replica_id=replica_id,
+            max_slots=max_slots,
+            max_seq_len=max_seq_len,
+            chunk_size=chunk_size,
+            buckets=buckets,
+            max_buckets=max_buckets,
+            target_mean_local_b=target_mean_local_b,
+            moe_crossover_t=moe_crossover_t,
+            use_aclgraph=use_aclgraph,
+        )
+        if worker.use_aclgraph:
+            worker.warmup_and_capture_all_buckets(verbose=(verbose and replica_id == 0))
+        return worker
+
+    # ---------------- Core Model Forward Paths ----------------
+
+    @torch.inference_mode()
+    def forward_chunk_prefill(
+        self,
+        input_ids: torch.Tensor,
+        slot_id: int,
+        start_pos: int,
+        compute_next_token: bool = True,
+        return_logits: bool = False,
+    ) -> Optional[torch.Tensor]:
+        """Run one causal chunk prefill [1, S_chunk] into KV slot `slot_id` at `start_pos`."""
+        s_chunk = input_ids.shape[1]
+        hidden = F.embedding(input_ids, self.model.embed_tokens)  # [1, S_chunk, H]
+        residual: Optional[torch.Tensor] = None
+        cos, sin = self.model.rotary.get_cos_sin_prefill(start_pos, s_chunk)
+
+        for layer in self.model.layers:
+            normed, residual = fused_add_rms_norm(
+                hidden, residual, layer.input_layernorm_weight, layer.eps
+            )
+            qkv = layer._proj_qkv(normed)
+            q, k, v = torch.split(
+                qkv, [layer.q_local_dim, layer.kv_local_dim, layer.kv_local_dim], dim=-1
+            )
+            q = rms_norm(
+                q.view(1, s_chunk, layer.local_q_heads, layer.head_dim),
+                layer.q_norm_weight,
+                layer.eps,
+            ).transpose(1, 2)
+            k = rms_norm(
+                k.view(1, s_chunk, layer.local_kv_heads, layer.head_dim),
+                layer.k_norm_weight,
+                layer.eps,
+            ).transpose(1, 2)
+            v = v.view(1, s_chunk, layer.local_kv_heads, layer.head_dim).transpose(1, 2)
+
+            q, k = apply_rotary_pos_emb(q, k, cos, sin)
+            k_full, v_full = self.kv_pool.write_chunk_prefill(
+                layer.layer_idx, slot_id, k, v, start_pos=start_pos
+            )
+            attn_out = _chunked_prefill_attention(
+                q,
+                k_full,
+                v_full,
+                start_pos=start_pos,
+                num_q_heads=layer.local_q_heads,
+                num_kv_heads=layer.local_kv_heads,
+                head_dim=layer.head_dim,
+                backend=self.attn_backend,
+            )
+            attn_out = attn_out.transpose(1, 2).contiguous().view(1, s_chunk, layer.q_local_dim)
+            attn_out = layer._proj_o(attn_out)
+
+            normed_moe, residual = fused_add_rms_norm(
+                attn_out, residual, layer.post_attention_layernorm_weight, layer.eps
+            )
+            hidden = _forward_moe_regime2(layer.moe, normed_moe, self.moe_crossover_t)
+
+        if not compute_next_token:
+            return None
+
+        hidden, _ = fused_add_rms_norm(
+            hidden, residual, self.model.norm_weight, self.cfg.rms_norm_eps
+        )
+        last_hidden = hidden[:, -1, :]  # [1, H]
+        if return_logits:
+            return self.model._lm_head_full_logits(last_hidden)
+        return self.model._lm_head_greedy(last_hidden)
+
+    @torch.inference_mode()
+    def forward_decode_varpos(
+        self,
+        token_ids: torch.Tensor,
+        positions: torch.Tensor,
+        b_bkt: int,
+        return_logits: bool = False,
+    ) -> torch.Tensor:
+        """ACLGraph-safe single-token decode across B_bkt heterogeneous-position slots."""
+        hidden = F.embedding(token_ids, self.model.embed_tokens)  # [B_bkt, 1, H]
+        residual: Optional[torch.Tensor] = None
+
+        kv_bool_mask = self.slot_bool_mask[:b_bkt]
+        kv_add_mask = self.slot_add_mask[:b_bkt] if self.slot_add_mask is not None else None
+
+        # When B_bkt == 1, we can directly leverage our Stage-2 FusedQkNormRopeKvScatter kernel!
+        fused_qk_rope_kv = get_kernel("fused_qk_norm_rope_kv_scatter")
+        use_fused_b1 = (
+            b_bkt == 1
+            and fused_qk_rope_kv is not None
+            and hidden.device.type == "npu"
+            and hidden.dtype == torch.bfloat16
+        )
+
+        if not use_fused_b1:
+            # Per-slot RoPE lookup: [B_bkt, 1, 1, D] -> broadcasts cleanly across N heads in npu_rotary_mul
+            cos = self.model.rotary.cos_cache.index_select(0, positions).view(
+                b_bkt, 1, 1, self.cfg.head_dim
+            )
+            sin = self.model.rotary.sin_cache.index_select(0, positions).view(
+                b_bkt, 1, 1, self.cfg.head_dim
+            )
+        else:
+            cos, sin = None, None
+
+        for layer in self.model.layers:
+            normed, residual = fused_add_rms_norm(
+                hidden, residual, layer.input_layernorm_weight, layer.eps
+            )
+            qkv = layer._proj_qkv(normed)  # [B_bkt, 1, q+2kv]
+
+            if use_fused_b1:
+                k_cache = self.kv_pool.k_cache[layer.layer_idx, :1]
+                v_cache = self.kv_pool.v_cache[layer.layer_idx, :1]
+                q = fused_qk_rope_kv(
+                    qkv.view(1, -1),
+                    layer.q_norm_weight,
+                    layer.k_norm_weight,
+                    self.model.rotary.cos_cache,
+                    self.model.rotary.sin_cache,
+                    positions,
+                    k_cache,
+                    v_cache,
+                )
+            else:
+                q, k, v = torch.split(
+                    qkv, [layer.q_local_dim, layer.kv_local_dim, layer.kv_local_dim], dim=-1
+                )
+                q = rms_norm(
+                    q.view(b_bkt, 1, layer.local_q_heads, layer.head_dim),
+                    layer.q_norm_weight,
+                    layer.eps,
+                ).transpose(1, 2)
+                k = rms_norm(
+                    k.view(b_bkt, 1, layer.local_kv_heads, layer.head_dim),
+                    layer.k_norm_weight,
+                    layer.eps,
+                ).transpose(1, 2)
+                v = v.view(b_bkt, 1, layer.local_kv_heads, layer.head_dim).transpose(1, 2)
+                q, k = apply_rotary_pos_emb(q, k, cos, sin)
+                k_cache, v_cache = self.kv_pool.scatter_decode_varpos(
+                    layer.layer_idx, k, v, positions, b_bkt=b_bkt
+                )
+
+            attn_out = _varpos_decode_attention(
+                q,
+                k_cache,
+                v_cache,
+                kv_bool_mask=kv_bool_mask,
+                kv_add_mask=kv_add_mask,
+                num_q_heads=layer.local_q_heads,
+                num_kv_heads=layer.local_kv_heads,
+                head_dim=layer.head_dim,
+                backend=self.attn_backend,
+            )
+            attn_out = attn_out.transpose(1, 2).contiguous().view(b_bkt, 1, layer.q_local_dim)
+            attn_out = layer._proj_o(attn_out)
+
+            normed_moe, residual = fused_add_rms_norm(
+                attn_out, residual, layer.post_attention_layernorm_weight, layer.eps
+            )
+            hidden = _forward_moe_regime2(layer.moe, normed_moe, self.moe_crossover_t)
+
+        hidden, _ = fused_add_rms_norm(
+            hidden, residual, self.model.norm_weight, self.cfg.rms_norm_eps
+        )
+        last_hidden = hidden[:, 0, :]  # [B_bkt, H]
+        if return_logits:
+            return self.model._lm_head_full_logits(last_hidden)
+        return self.model._lm_head_greedy(last_hidden)
+
+    # ---------------- ACLGraph Capture for Optimal Buckets ----------------
+
+    def _get_or_init_bucket(self, b_bkt: int) -> _BucketGraphState:
+        if b_bkt in self._bucket_states:
+            return self._bucket_states[b_bkt]
+
+        state = _BucketGraphState(
+            bucket_size=b_bkt,
+            token_ids=torch.zeros((b_bkt, 1), dtype=torch.long, device=self.device),
+            positions=torch.full((b_bkt,), self.scratch_pos, dtype=torch.long, device=self.device),
+            out_tokens=torch.zeros((b_bkt,), dtype=torch.long, device=self.device),
+            graph=None,
+        )
+
+        if self.use_aclgraph:
+            # 2 eager warmup runs to initialize CANN tiling/workspace caches before capture
+            for _ in range(2):
+                out = self.forward_decode_varpos(state.token_ids, state.positions, b_bkt=b_bkt)
+                state.out_tokens.copy_(out)
+            torch.npu.synchronize()
+
+            g = torch.npu.NPUGraph()
+            with torch.npu.graph(g):
+                out = self.forward_decode_varpos(state.token_ids, state.positions, b_bkt=b_bkt)
+                state.out_tokens.copy_(out)
+            torch.npu.synchronize()
+            state.graph = g
+
+        self._bucket_states[b_bkt] = state
+        return state
+
+    def warmup_and_capture_all_buckets(self, verbose: bool = True) -> None:
+        """Pre-capture all DP-solved ACLGraph buckets (<= 7 graphs) and reset KV/masks cleanly."""
+        t0 = time.perf_counter()
+        # Capture largest bucket first so CANN memory pool pre-allocates peak workspace once
+        for b_bkt in reversed(self.buckets):
+            self._get_or_init_bucket(b_bkt)
+        # Cleanly reset masks and KV cache after warmup capture
+        self.reset_state()
+        if verbose:
+            dt = time.perf_counter() - t0
+            print(
+                f"[DP{self.replica_id}] Captured {len(self.buckets)} DP-optimal ACLGraphs "
+                f"{self.buckets} (crossover_t={self.moe_crossover_t}, max_seq={self.max_seq_len}) "
+                f"in {dt:.1f}s",
+                flush=True,
+            )
+
+    def reset_state(self) -> None:
+        self.kv_pool.k_cache.zero_()
+        self.kv_pool.v_cache.zero_()
+        self.kv_pool.occupied = [False] * self.max_slots
+        self.kv_pool.seq_lens = [0] * self.max_slots
+        self.slot_bool_mask.fill_(True)
+        self.slot_bool_mask[:, :, :, self.scratch_pos] = False
+        if self.slot_add_mask is not None:
+            self.slot_add_mask.fill_(-1e4)
+            self.slot_add_mask[:, :, :, self.scratch_pos] = 0.0
+        self.waiting_queue.clear()
+        self.prefilling_queue.clear()
+        self.decoding_slots.clear()
+        self.completed_results.clear()
+
+    def _init_slot_mask_after_prefill(self, slot_id: int, prompt_len: int) -> None:
+        self.slot_bool_mask[slot_id, :, :, :prompt_len] = False
+        self.slot_bool_mask[slot_id, :, :, prompt_len:] = True
+        if self.slot_add_mask is not None:
+            self.slot_add_mask[slot_id, :, :, :prompt_len] = 0.0
+            self.slot_add_mask[slot_id, :, :, prompt_len:] = -1e4
+
+    def _clear_slot_mask(self, slot_id: int) -> None:
+        self.slot_bool_mask[slot_id, :, :, :] = True
+        self.slot_bool_mask[slot_id, :, :, self.scratch_pos] = False
+        if self.slot_add_mask is not None:
+            self.slot_add_mask[slot_id, :, :, :] = -1e4
+            self.slot_add_mask[slot_id, :, :, self.scratch_pos] = 0.0
+
+    # ---------------- Continuous Batching + Chunked Prefill Scheduler ----------------
+
+    def add_request(self, req: EnterpriseRequest) -> None:
+        if req.submit_time <= 0.0:
+            req.submit_time = time.perf_counter()
+        self.waiting_queue.append(req)
+
+    def has_pending_work(self) -> bool:
+        return bool(self.waiting_queue or self.prefilling_queue or self.decoding_slots)
+
+    def current_load(self) -> int:
+        return len(self.waiting_queue) + len(self.prefilling_queue) + len(self.decoding_slots)
+
+    def _admit_waiting(self) -> None:
+        while self.waiting_queue and self.kv_pool.num_active() < self.max_slots:
+            slot_id = self.kv_pool.allocate_slot()
+            if slot_id is None:
+                break
+            req = self.waiting_queue.popleft()
+            req.slot_id = slot_id
+            req.prefill_offset = 0
+            self.prefilling_queue.append(req)
+
+    def _finish_request(self, req: EnterpriseRequest, now: float) -> None:
+        req.finish_time = now
+        self.kv_pool.free_slot(req.slot_id)
+        self._clear_slot_mask(req.slot_id)
+        ttft_ms = (req.first_token_time - req.submit_time) * 1000.0
+        itl_ms: List[float] = []
+        for i in range(1, len(req.token_timestamps)):
+            itl_ms.append((req.token_timestamps[i] - req.token_timestamps[i - 1]) * 1000.0)
+        tpot_ms = (sum(itl_ms) / len(itl_ms)) if itl_ms else 0.0
+        e2e_ms = (req.finish_time - req.submit_time) * 1000.0
+        self.completed_results.append(
+            RequestResult(
+                req_id=req.req_id,
+                replica_id=self.replica_id,
+                prompt_len=len(req.prompt_ids),
+                output_len=len(req.generated_ids),
+                generated_ids=list(req.generated_ids),
+                ttft_ms=ttft_ms,
+                tpot_ms=tpot_ms,
+                itl_ms=itl_ms,
+                e2e_ms=e2e_ms,
+            )
+        )
+
+    def _run_one_prefill_chunk(self) -> None:
+        req = self.prefilling_queue[0]
+        prompt_len = len(req.prompt_ids)
+        start_pos = req.prefill_offset
+        end_pos = min(prompt_len, start_pos + self.chunk_size)
+        is_last_chunk = (end_pos == prompt_len)
+
+        chunk_ids = torch.tensor(
+            [req.prompt_ids[start_pos:end_pos]], dtype=torch.long, device=self.device
+        )
+        next_tok = self.forward_chunk_prefill(
+            chunk_ids,
+            slot_id=req.slot_id,
+            start_pos=start_pos,
+            compute_next_token=is_last_chunk,
+        )
+        self.stats_prefill_chunks += 1
+        req.prefill_offset = end_pos
+        self.kv_pool.seq_lens[req.slot_id] = end_pos
+
+        if is_last_chunk:
+            self.prefilling_queue.popleft()
+            tok_id = int(next_tok.item())
+            now = time.perf_counter()
+            req.first_token_time = now
+            req.generated_ids.append(tok_id)
+            req.token_timestamps.append(now)
+            self._init_slot_mask_after_prefill(req.slot_id, prompt_len)
+
+            done = (len(req.generated_ids) >= req.max_new_tokens) or (
+                not req.ignore_eos and tok_id == self.eos_token_id
+            )
+            if done:
+                self._finish_request(req, now)
+            else:
+                self.decoding_slots[req.slot_id] = req
+
+    def _run_one_decode_step(self) -> None:
+        if not self.decoding_slots:
+            return
+        span = max(self.decoding_slots.keys()) + 1
+        b_bkt = select_bucket(span, self.buckets)
+        state = self._get_or_init_bucket(b_bkt)
+
+        tok_list = [0] * b_bkt
+        pos_list = [self.scratch_pos] * b_bkt
+        for slot_id, req in self.decoding_slots.items():
+            tok_list[slot_id] = req.generated_ids[-1]
+            pos_list[slot_id] = self.kv_pool.seq_lens[slot_id]
+
+        # Tiny H2D copy (<= 24 int64s = 192 bytes)
+        state.token_ids.copy_(
+            torch.tensor(tok_list, dtype=torch.long).view(b_bkt, 1), non_blocking=False
+        )
+        state.positions.copy_(
+            torch.tensor(pos_list, dtype=torch.long), non_blocking=False
+        )
+
+        # Unmask newly written position for every active slot in ONE vectorized device scatter!
+        idx_4d = state.positions.view(b_bkt, 1, 1, 1)
+        self.slot_bool_mask[:b_bkt].scatter_(3, idx_4d, False)
+        if self.slot_add_mask is not None:
+            self.slot_add_mask[:b_bkt].scatter_(3, idx_4d, 0.0)
+
+        if state.graph is not None:
+            state.graph.replay()
+            next_toks = state.out_tokens.tolist()
+        else:
+            out = self.forward_decode_varpos(state.token_ids, state.positions, b_bkt=b_bkt)
+            next_toks = out.tolist()
+
+        now = time.perf_counter()
+        self.stats_decode_steps += 1
+        self.stats_total_active_slots += len(self.decoding_slots)
+        self.stats_total_padded_slots += b_bkt - len(self.decoding_slots)
+
+        finished_slots: List[int] = []
+        for slot_id, req in self.decoding_slots.items():
+            tok_id = int(next_toks[slot_id])
+            self.kv_pool.seq_lens[slot_id] += 1
+            req.generated_ids.append(tok_id)
+            req.token_timestamps.append(now)
+            done = (len(req.generated_ids) >= req.max_new_tokens) or (
+                not req.ignore_eos and tok_id == self.eos_token_id
+            ) or (self.kv_pool.seq_lens[slot_id] >= self.max_seq_len - 1)
+            if done:
+                finished_slots.append(slot_id)
+
+        for slot_id in finished_slots:
+            req = self.decoding_slots.pop(slot_id)
+            self._finish_request(req, now)
+
+    def step(self) -> List[RequestResult]:
+        """Advance scheduler by one interleaved iteration (up to chunks_per_decode chunks + 1 decode)."""
+        self._admit_waiting()
+
+        chunks_done = 0
+        while self.prefilling_queue and chunks_done < self.chunks_per_decode:
+            self._run_one_prefill_chunk()
+            chunks_done += 1
+            # Re-admit immediately if a 1-token request finished
+            self._admit_waiting()
+
+        if self.decoding_slots:
+            self._run_one_decode_step()
+            self._admit_waiting()
+
+        if self.completed_results:
+            done = self.completed_results
+            self.completed_results = []
+            return done
+        return []
+
+    def run_until_complete(self) -> List[RequestResult]:
+        all_results: List[RequestResult] = []
+        while self.has_pending_work():
+            all_results.extend(self.step())
+        return all_results
