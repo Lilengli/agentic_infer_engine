@@ -1,8 +1,9 @@
-"""Topology-Aware DP=4 Zero-Communication Coordinator & Least-Loaded Request Router.
+"""Topology-Aware DP x TP Zero-Cross-Plane Coordinator & Least-Loaded Request Router.
 
-Spawns N independent TP=1 Hybrid-W8A8 EnterpriseReplicaWorker processes (default 4 on NPU 0,1,2,3),
-completely eliminating cross-plane RoCE / SYS communication tax (e.g. NPU6 island on asymmetric nodes)
-while providing true Continuous Batching + Chunked Prefill + DP-Optimal ACLGraph Bucketing per replica.
+Supports both:
+  - Asymmetric 1+3 nodes: DP=4 x TP=1 (W8A8), device_groups=[(0,), (1,), (2,), (3,)], 0 comm.
+  - Symmetric  2+2 nodes: DP=2 x TP=2 (BF16 or W8A8), device_groups=[(0,1), (2,3)], where each
+    DP replica runs an isolated pure-HCCS TP=2 HCCL group (ZERO cross-plane SYS/PHB RoCE traffic!).
 """
 
 from __future__ import annotations
@@ -14,7 +15,11 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence
 
+import torch
+import torch.distributed as dist
 import torch.multiprocessing as mp
+
+from musmith_npu.dist_utils import DistContext
 
 from .worker import EnterpriseReplicaWorker, EnterpriseRequest, RequestResult
 
@@ -55,20 +60,51 @@ class ServingBenchmarkMetrics:
 
 def _worker_process_main(
     replica_id: int,
-    device_id: int,
+    tp_rank: int,
+    tp_size: int,
+    local_device_id: int,
+    master_port: int,
     cfg_dict: Dict[str, Any],
-    in_queue: mp.Queue,
+    in_queue: Optional[mp.Queue],
     out_queue: mp.Queue,
+    tp_pipes: Any,
 ) -> None:
-    """Dedicated OS process for one TP=1 W8A8 replica (zero HCCL, zero GIL contention)."""
-    # Guarantee no unintended HCCL/RoCE initialization
+    """Dedicated OS process for one (dp_replica, tp_rank) worker (strictly inside its HCCS plane!)."""
+    # Strictly forbid cross-plane RoCE: each DP replica only uses pure intra-plane HCCS!
     os.environ.pop("HCCL_INTRA_ROCE_ENABLE", None)
 
     try:
+        try:
+            import torch_npu  # noqa: F401
+            has_npu = hasattr(torch, "npu") and torch.npu.is_available()
+        except Exception:
+            has_npu = False
+
+        if has_npu:
+            torch.npu.set_device(local_device_id)
+            device = torch.device(f"npu:{local_device_id}")
+            dist_backend = "hccl"
+        else:
+            device = torch.device("cpu")
+            dist_backend = "gloo"
+
+        if tp_size > 1:
+            os.environ["MASTER_ADDR"] = "127.0.0.1"
+            os.environ["MASTER_PORT"] = str(master_port)
+            dist.init_process_group(backend=dist_backend, rank=tp_rank, world_size=tp_size)
+
+        ctx = DistContext(
+            rank=tp_rank,
+            local_rank=local_device_id,
+            world_size=tp_size,
+            device=device,
+            is_npu=has_npu,
+        )
+
         worker = EnterpriseReplicaWorker.from_pretrained(
             model_dir=cfg_dict["model_dir"],
             replica_id=replica_id,
-            device_id=device_id,
+            device_id=local_device_id,
             quant=cfg_dict.get("quant", "w8a8"),
             max_slots=cfg_dict.get("max_slots", 48),
             max_graph_batch=cfg_dict.get("max_graph_batch", 32),
@@ -83,13 +119,29 @@ def _worker_process_main(
             use_aclgraph=cfg_dict.get("use_aclgraph", True),
             manifest_path=cfg_dict.get("manifest_path", None),
             verbose=cfg_dict.get("verbose", True),
+            ctx=ctx,
         )
+        if tp_size > 1:
+            dist.barrier()
+
+        if tp_rank > 0:
+            # Follower rank inside TP>1 replica: execute deterministic lockstep commands from tp_rank=0
+            worker.run_tp_follower_loop(tp_pipes)
+            if dist.is_initialized():
+                dist.destroy_process_group()
+            return
+
+        # Leader rank (tp_rank == 0): attach follower pipes & signal READY to coordinator
+        if tp_size > 1 and tp_pipes:
+            worker.tp_follower_pipes = list(tp_pipes)
+
         out_queue.put(
             (
                 "READY",
                 replica_id,
                 {
-                    "device_id": device_id,
+                    "devices": cfg_dict["replica_devices"][replica_id],
+                    "tp_size": tp_size,
                     "buckets": list(worker.buckets),
                     "max_slots": worker.max_slots,
                 },
@@ -98,20 +150,60 @@ def _worker_process_main(
     except Exception as exc:
         import traceback
 
-        out_queue.put(("ERROR", replica_id, f"{exc}\n{traceback.format_exc()}"))
+        out_queue.put(("ERROR", replica_id, f"[DP{replica_id}-TP{tp_rank}] {exc}\n{traceback.format_exc()}"))
+        if dist.is_initialized():
+            try:
+                dist.destroy_process_group()
+            except Exception:
+                pass
         return
 
-    while True:
-        # Drain all immediately available commands/requests without blocking if work is active
-        try:
-            if worker.has_pending_work():
-                while True:
-                    msg = in_queue.get_nowait()
+    assert in_queue is not None
+    try:
+        while True:
+            try:
+                if worker.has_pending_work():
+                    while True:
+                        msg = in_queue.get_nowait()
+                        if msg[0] == "SHUTDOWN":
+                            if worker.tp_follower_pipes:
+                                worker._broadcast_tp_cmd(("SHUTDOWN",))
+                            return
+                        elif msg[0] == "RESET":
+                            worker.reset_state()
+                            worker.stats_decode_steps = 0
+                            worker.stats_overflow_steps = 0
+                            worker.stats_prefill_chunks = 0
+                            worker.stats_total_padded_slots = 0
+                            worker.stats_total_active_slots = 0
+                            out_queue.put(("RESET_ACK", replica_id, None))
+                        elif msg[0] == "STATS":
+                            out_queue.put(
+                                (
+                                    "STATS_ACK",
+                                    replica_id,
+                                    {
+                                        "decode_steps": worker.stats_decode_steps,
+                                        "overflow_steps": worker.stats_overflow_steps,
+                                        "prefill_chunks": worker.stats_prefill_chunks,
+                                        "active_slots": worker.stats_total_active_slots,
+                                        "padded_slots": worker.stats_total_padded_slots,
+                                        "buckets": list(worker.buckets),
+                                    },
+                                )
+                            )
+                        elif msg[0] == "REQ":
+                            worker.add_request(msg[1])
+                else:
+                    msg = in_queue.get(timeout=0.05)
                     if msg[0] == "SHUTDOWN":
+                        if worker.tp_follower_pipes:
+                            worker._broadcast_tp_cmd(("SHUTDOWN",))
                         return
                     elif msg[0] == "RESET":
                         worker.reset_state()
                         worker.stats_decode_steps = 0
+                        worker.stats_overflow_steps = 0
                         worker.stats_prefill_chunks = 0
                         worker.stats_total_padded_slots = 0
                         worker.stats_total_active_slots = 0
@@ -123,6 +215,7 @@ def _worker_process_main(
                                 replica_id,
                                 {
                                     "decode_steps": worker.stats_decode_steps,
+                                    "overflow_steps": worker.stats_overflow_steps,
                                     "prefill_chunks": worker.stats_prefill_chunks,
                                     "active_slots": worker.stats_total_active_slots,
                                     "padded_slots": worker.stats_total_padded_slots,
@@ -132,59 +225,42 @@ def _worker_process_main(
                         )
                     elif msg[0] == "REQ":
                         worker.add_request(msg[1])
-            else:
-                msg = in_queue.get(timeout=0.05)
-                if msg[0] == "SHUTDOWN":
-                    return
-                elif msg[0] == "RESET":
-                    worker.reset_state()
-                    worker.stats_decode_steps = 0
-                    worker.stats_prefill_chunks = 0
-                    worker.stats_total_padded_slots = 0
-                    worker.stats_total_active_slots = 0
-                    out_queue.put(("RESET_ACK", replica_id, None))
-                elif msg[0] == "STATS":
-                    out_queue.put(
-                        (
-                            "STATS_ACK",
-                            replica_id,
-                            {
-                                "decode_steps": worker.stats_decode_steps,
-                                "prefill_chunks": worker.stats_prefill_chunks,
-                                "active_slots": worker.stats_total_active_slots,
-                                "padded_slots": worker.stats_total_padded_slots,
-                                "buckets": list(worker.buckets),
-                            },
-                        )
-                    )
-                elif msg[0] == "REQ":
-                    worker.add_request(msg[1])
-                    # Drain any additional burst requests queued simultaneously
-                    while True:
-                        try:
-                            m2 = in_queue.get_nowait()
-                        except queue.Empty:
-                            break
-                        if m2[0] == "REQ":
-                            worker.add_request(m2[1])
-                        elif m2[0] == "SHUTDOWN":
-                            return
-        except queue.Empty:
-            pass
+                        while True:
+                            try:
+                                m2 = in_queue.get_nowait()
+                            except queue.Empty:
+                                break
+                            if m2[0] == "REQ":
+                                worker.add_request(m2[1])
+                            elif m2[0] == "SHUTDOWN":
+                                if worker.tp_follower_pipes:
+                                    worker._broadcast_tp_cmd(("SHUTDOWN",))
+                                return
+            except queue.Empty:
+                pass
 
-        if worker.has_pending_work():
-            finished = worker.step()
-            for res in finished:
-                out_queue.put(("RESULT", replica_id, res))
+            if worker.has_pending_work():
+                finished = worker.step()
+                for res in finished:
+                    out_queue.put(("RESULT", replica_id, res))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 class DP4Coordinator:
-    """Multi-NPU Data-Parallel Coordinator with Least-Loaded Request Routing."""
+    """Multi-NPU Topology-Aware DP x TP Coordinator with Least-Loaded Request Routing.
+
+    Backward compatible with `device_ids=(0,1,2,3)` (DP=4 x TP=1) and seamlessly supports
+    `tp_size=2` / `device_groups=[(0,1), (2,3)]` (DP=2 x TP=2 pure intra-plane HCCS!).
+    """
 
     def __init__(
         self,
         model_dir: str,
         device_ids: Sequence[int] = (0, 1, 2, 3),
+        tp_size: int = 1,
+        device_groups: Optional[Sequence[Sequence[int]]] = None,
         quant: str = "w8a8",
         max_slots_per_replica: int = 48,
         max_graph_batch: int = 32,
@@ -200,8 +276,20 @@ class DP4Coordinator:
         manifest_path: Optional[str] = None,
         verbose: bool = True,
     ) -> None:
-        self.device_ids = list(device_ids)
-        self.num_replicas = len(self.device_ids)
+        if device_groups is not None:
+            self.device_groups = [list(g) for g in device_groups]
+            self.tp_size = len(self.device_groups[0])
+            assert all(len(g) == self.tp_size for g in self.device_groups)
+        else:
+            dev_list = list(device_ids)
+            assert len(dev_list) % tp_size == 0, f"{len(dev_list)} devices not divisible by tp_size={tp_size}"
+            self.tp_size = int(tp_size)
+            self.device_groups = [
+                dev_list[i : i + self.tp_size] for i in range(0, len(dev_list), self.tp_size)
+            ]
+
+        self.device_ids = [d for g in self.device_groups for d in g]
+        self.num_replicas = len(self.device_groups)
         self.verbose = verbose
 
         self._mp_ctx = mp.get_context("spawn")
@@ -213,6 +301,7 @@ class DP4Coordinator:
         cfg_dict = {
             "model_dir": str(model_dir),
             "quant": quant,
+            "replica_devices": self.device_groups,
             "max_slots": max_slots_per_replica,
             "max_graph_batch": max_graph_batch,
             "max_seq_len": max_seq_len,
@@ -231,18 +320,71 @@ class DP4Coordinator:
         t0 = time.perf_counter()
         if verbose:
             print(
-                f"[DP{self.num_replicas}] Launching {self.num_replicas} zero-RoCE TP=1 {quant.upper()} "
-                f"replicas on devices {self.device_ids}...",
+                f"[DP{self.num_replicas}xTP{self.tp_size}] Launching {self.num_replicas} zero-RoCE "
+                f"TP={self.tp_size} {quant.upper()} replicas on device groups {self.device_groups}...",
                 flush=True,
             )
 
-        for r_id, dev_id in enumerate(self.device_ids):
-            p = self._mp_ctx.Process(
-                target=_worker_process_main,
-                args=(r_id, dev_id, cfg_dict, self._in_queues[r_id], self._out_queue),
-            )
-            p.start()
-            self._procs.append(p)
+        orig_vis = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+        base_port = 29600 + (os.getpid() % 1000)
+
+        try:
+            for r_id, dev_grp in enumerate(self.device_groups):
+                # Isolate each TP>1 replica to ONLY its intra-plane HCCS devices via ASCEND_RT_VISIBLE_DEVICES
+                # so HCCL sees clean logical npu:0..tp_size-1 matching battle-tested 2-card TP=2!
+                if self.tp_size > 1:
+                    os.environ["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(str(d) for d in dev_grp)
+                    leader_pipes = []
+                    follower_pipes = []
+                    for _ in range(1, self.tp_size):
+                        parent_conn, child_conn = self._mp_ctx.Pipe(duplex=False)
+                        # Pipe(duplex=False) returns (recv_conn, send_conn)!
+                        follower_pipes.append(parent_conn)
+                        leader_pipes.append(child_conn)
+
+                    for tp_r in range(self.tp_size):
+                        p = self._mp_ctx.Process(
+                            target=_worker_process_main,
+                            args=(
+                                r_id,
+                                tp_r,
+                                self.tp_size,
+                                tp_r,  # local device 0..tp_size-1 inside visible group
+                                base_port + r_id,
+                                cfg_dict,
+                                self._in_queues[r_id] if tp_r == 0 else None,
+                                self._out_queue,
+                                leader_pipes if tp_r == 0 else follower_pipes[tp_r - 1],
+                            ),
+                        )
+                        p.start()
+                        self._procs.append(p)
+                else:
+                    if orig_vis is None:
+                        os.environ.pop("ASCEND_RT_VISIBLE_DEVICES", None)
+                    else:
+                        os.environ["ASCEND_RT_VISIBLE_DEVICES"] = orig_vis
+                    p = self._mp_ctx.Process(
+                        target=_worker_process_main,
+                        args=(
+                            r_id,
+                            0,
+                            1,
+                            dev_grp[0],
+                            base_port + r_id,
+                            cfg_dict,
+                            self._in_queues[r_id],
+                            self._out_queue,
+                            None,
+                        ),
+                    )
+                    p.start()
+                    self._procs.append(p)
+        finally:
+            if orig_vis is None:
+                os.environ.pop("ASCEND_RT_VISIBLE_DEVICES", None)
+            else:
+                os.environ["ASCEND_RT_VISIBLE_DEVICES"] = orig_vis
 
         ready_count = 0
         while ready_count < self.num_replicas:
@@ -256,14 +398,14 @@ class DP4Coordinator:
                     self.buckets = payload["buckets"]
                 if verbose:
                     print(
-                        f"[DP{r_id}] Ready on NPU:{payload['device_id']} "
-                        f"(slots={payload['max_slots']}, buckets={payload['buckets']})",
+                        f"[DP{r_id}] Ready on NPUs {payload['devices']} (TP={payload['tp_size']}, "
+                        f"slots={payload['max_slots']}, buckets={payload['buckets']})",
                         flush=True,
                     )
 
         if verbose:
             print(
-                f"[DP{self.num_replicas}] All {self.num_replicas} replicas ready in "
+                f"[DP{self.num_replicas}xTP{self.tp_size}] All {self.num_replicas} replicas ready in "
                 f"{time.perf_counter() - t0:.1f}s! Total KV slot capacity = "
                 f"{self.num_replicas * max_slots_per_replica}",
                 flush=True,
@@ -285,6 +427,7 @@ class DP4Coordinator:
         total_active = 0
         total_padded = 0
         total_decode_steps = 0
+        total_overflow_steps = 0
         total_chunks = 0
         while acks < self.num_replicas:
             tag, _, payload = self._out_queue.get()
@@ -293,12 +436,12 @@ class DP4Coordinator:
                 total_active += payload["active_slots"]
                 total_padded += payload["padded_slots"]
                 total_decode_steps += payload["decode_steps"]
+                total_overflow_steps += payload.get("overflow_steps", 0)
                 total_chunks += payload["prefill_chunks"]
-        pad_pct = (
-            100.0 * total_padded / max(total_active + total_padded, 1)
-        )
+        pad_pct = 100.0 * total_padded / max(total_active + total_padded, 1)
         return {
             "decode_steps": total_decode_steps,
+            "overflow_steps": total_overflow_steps,
             "prefill_chunks": total_chunks,
             "active_slots": total_active,
             "padded_slots": total_padded,
@@ -312,11 +455,7 @@ class DP4Coordinator:
         max_concurrency: int,
         ignore_eos: bool = True,
     ) -> tuple[ServingBenchmarkMetrics, List[RequestResult]]:
-        """Closed-loop benchmark matching `vllm bench serve --max-concurrency C` apples-to-apples!
-
-        Maintains exactly `max_concurrency` in-flight requests across all DP replicas using
-        Least-Loaded Request Routing until all `len(prompts)` requests complete.
-        """
+        """Closed-loop benchmark matching `vllm bench serve --max-concurrency C` apples-to-apples!"""
         self.reset_all()
         num_prompts = len(prompts)
         in_flight_per_replica = [0] * self.num_replicas
@@ -327,7 +466,6 @@ class DP4Coordinator:
 
         def submit_one(now: float) -> None:
             nonlocal next_req_idx, rr_cursor
-            # Least-Loaded routing with round-robin tie-breaker
             best_r = min(
                 range(self.num_replicas),
                 key=lambda r: (in_flight_per_replica[r], (r - rr_cursor) % self.num_replicas),
@@ -345,7 +483,6 @@ class DP4Coordinator:
             next_req_idx += 1
 
         t_start = time.perf_counter()
-        # Launch initial burst up to max_concurrency
         initial = min(max_concurrency, num_prompts)
         for _ in range(initial):
             submit_one(t_start)
@@ -399,7 +536,7 @@ class DP4Coordinator:
             except Exception:
                 pass
         for p in self._procs:
-            p.join(timeout=10.0)
+            p.join(timeout=15.0)
             if p.is_alive():
                 p.terminate()
         self._procs.clear()

@@ -10,10 +10,13 @@ Verifies:
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -270,9 +273,178 @@ def test_heterogeneous_continuous_batching_parity() -> None:
     )
 
 
+def _tp2_worker_entry(rank: int, port: int, state_dict_tp1: dict, test_cases: list, pipe_conn, out_q) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=2)
+    try:
+        cfg = Qwen3MoEConfig(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            moe_intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            num_experts=8,
+            num_experts_per_tok=2,
+            norm_topk_prob=True,
+            rms_norm_eps=1e-6,
+            rope_theta=10000.0,
+            max_position_embeddings=64,
+        )
+        ctx = DistContext(rank=rank, local_rank=rank, world_size=2, device=torch.device("cpu"), is_npu=False)
+        model = Qwen3MoEModel(
+            cfg=cfg, ctx=ctx, max_seq_len=64, dtype=torch.float32, attn_backend="sdpa", quant="bf16"
+        )
+        # Shard TP=1 weights cleanly into TP=2 rank slices
+        with torch.no_grad():
+            model.embed_tokens.copy_(state_dict_tp1["embed_tokens"])
+            model.norm_weight.copy_(state_dict_tp1["norm_weight"])
+            v_loc = cfg.vocab_size // 2
+            model.lm_head_weight.copy_(state_dict_tp1["lm_head_weight"][rank * v_loc : (rank + 1) * v_loc])
+            for i, layer in enumerate(model.layers):
+                p = f"layers.{i}."
+                layer.input_layernorm_weight.copy_(state_dict_tp1[p + "input_layernorm_weight"])
+                layer.post_attention_layernorm_weight.copy_(state_dict_tp1[p + "post_attention_layernorm_weight"])
+                layer.q_norm_weight.copy_(state_dict_tp1[p + "q_norm_weight"])
+                layer.k_norm_weight.copy_(state_dict_tp1[p + "k_norm_weight"])
+                # Split fused wqkv [q_full + k_full + v_full, H] into rank's Q, K, V slices
+                q_full = cfg.num_attention_heads * cfg.head_dim
+                kv_full = cfg.num_key_value_heads * cfg.head_dim
+                wq, wk, wv = torch.split(state_dict_tp1[p + "wqkv"], [q_full, kv_full, kv_full], dim=0)
+                q_l, kv_l = q_full // 2, kv_full // 2
+                layer.wqkv.copy_(
+                    torch.cat(
+                        [
+                            wq[rank * q_l : (rank + 1) * q_l],
+                            wk[rank * kv_l : (rank + 1) * kv_l],
+                            wv[rank * kv_l : (rank + 1) * kv_l],
+                        ],
+                        dim=0,
+                    )
+                )
+                layer.wo.copy_(state_dict_tp1[p + "wo"][:, rank * q_l : (rank + 1) * q_l])
+                layer.moe.gate_weight.copy_(state_dict_tp1[p + "moe.gate_weight"])
+                # w_gate_up is [E, H, 2*I_full] -> split gate and up halves along dim 2
+                i_full = cfg.moe_intermediate_size
+                i_l = i_full // 2
+                wg, wu = torch.split(state_dict_tp1[p + "moe.w_gate_up"], [i_full, i_full], dim=2)
+                layer.moe.w_gate_up.copy_(
+                    torch.cat(
+                        [wg[:, :, rank * i_l : (rank + 1) * i_l], wu[:, :, rank * i_l : (rank + 1) * i_l]],
+                        dim=2,
+                    )
+                )
+                layer.moe.w_down.copy_(state_dict_tp1[p + "moe.w_down"][:, rank * i_l : (rank + 1) * i_l, :])
+
+        worker = EnterpriseReplicaWorker(
+            model,
+            cfg,
+            replica_id=0,
+            max_slots=3,
+            max_graph_batch=2,
+            max_seq_len=64,
+            chunk_size=4,
+            prefill_token_budget=10,
+            buckets=[1, 2],
+            use_aclgraph=False,
+        )
+        dist.barrier()
+
+        if rank == 1:
+            worker.run_tp_follower_loop(pipe_conn)
+            return
+
+        worker.tp_follower_pipes = [pipe_conn]
+        for rid, p_ids, gen_len in test_cases:
+            worker.add_request(EnterpriseRequest(req_id=rid, prompt_ids=p_ids, max_new_tokens=gen_len))
+        res = worker.run_until_complete()
+        worker._broadcast_tp_cmd(("SHUTDOWN",))
+        out_q.put({r.req_id: r.generated_ids for r in res})
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_tp2_bf16_lockstep_parity() -> None:
+    """Verify 2-process Gloo TP=2 BF16 lockstep replica matches TP=1 BF16 100% token-for-token!"""
+    torch.manual_seed(5678)
+    cfg = Qwen3MoEConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        num_experts=8,
+        num_experts_per_tok=2,
+        norm_topk_prob=True,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        max_position_embeddings=64,
+    )
+    ctx1 = DistContext(rank=0, local_rank=0, world_size=1, device=torch.device("cpu"), is_npu=False)
+    m1 = Qwen3MoEModel(cfg=cfg, ctx=ctx1, max_seq_len=64, dtype=torch.float32, attn_backend="sdpa", quant="bf16")
+    with torch.no_grad():
+        m1.embed_tokens.normal_(0, 0.05)
+        m1.norm_weight.fill_(1.0)
+        m1.lm_head_weight.normal_(0, 0.05)
+        for layer in m1.layers:
+            layer.input_layernorm_weight.fill_(1.0)
+            layer.post_attention_layernorm_weight.fill_(1.0)
+            layer.wqkv.normal_(0, 0.05)
+            layer.wo.normal_(0, 0.05)
+            layer.q_norm_weight.fill_(1.0)
+            layer.k_norm_weight.fill_(1.0)
+            layer.moe.gate_weight.normal_(0, 0.1)
+            layer.moe.w_gate_up.normal_(0, 0.05)
+            layer.moe.w_down.normal_(0, 0.05)
+
+    test_cases = [
+        (0, [10, 21, 32, 43, 54], 6),
+        (1, [7, 18, 29, 40, 51, 62, 73, 84, 95, 106, 117], 4),
+        (2, [3, 14, 25, 36, 47, 58, 69], 5),
+        (3, [99, 88, 77, 66, 55, 44], 5),
+    ]
+
+    # Reference TP=1 BF16
+    w1 = EnterpriseReplicaWorker(
+        m1, cfg, max_slots=3, max_graph_batch=2, max_seq_len=64, chunk_size=4,
+        prefill_token_budget=10, buckets=[1, 2], use_aclgraph=False,
+    )
+    for rid, p_ids, gen_len in test_cases:
+        w1.add_request(EnterpriseRequest(req_id=rid, prompt_ids=p_ids, max_new_tokens=gen_len))
+    ref_out = {r.req_id: r.generated_ids for r in w1.run_until_complete()}
+
+    # Distributed 2-process Gloo TP=2 BF16
+    sd = {k: v.detach().clone() for k, v in m1.state_dict().items()}
+    mp_ctx = mp.get_context("spawn")
+    recv_conn, send_conn = mp_ctx.Pipe(duplex=False)
+    out_q = mp_ctx.Queue()
+    port = 29700 + (os.getpid() % 1000)
+
+    p0 = mp_ctx.Process(target=_tp2_worker_entry, args=(0, port, sd, test_cases, send_conn, out_q))
+    p1 = mp_ctx.Process(target=_tp2_worker_entry, args=(1, port, sd, test_cases, recv_conn, out_q))
+    p0.start()
+    p1.start()
+    tp2_out = out_q.get(timeout=30.0)
+    p0.join(timeout=15.0)
+    p1.join(timeout=15.0)
+    assert p0.exitcode == 0 and p1.exitcode == 0, f"TP=2 workers exited with {p0.exitcode}, {p1.exitcode}"
+
+    for rid in ref_out:
+        assert tp2_out[rid] == ref_out[rid], f"TP=2 mismatch on req {rid}: {tp2_out[rid]} vs {ref_out[rid]}"
+    print("[PASS] test_tp2_bf16_lockstep_parity: 2-process Gloo TP=2 BF16 matched TP=1 100% token-for-token!")
+
+
 if __name__ == "__main__":
     test_bucket_planner()
     test_chunked_prefill_exact_parity()
     test_ragged_batched_chunked_prefill_parity()
     test_heterogeneous_continuous_batching_parity()
+    test_tp2_bf16_lockstep_parity()
     print("\nALL ENTERPRISE ENGINE CPU TESTS PASSED!")

@@ -30,7 +30,7 @@ from musmith_npu.attention import (
     rms_norm,
 )
 from musmith_npu.config import Qwen3MoEConfig
-from musmith_npu.dist_utils import DistContext
+from musmith_npu.dist_utils import DistContext, all_reduce_sum
 from musmith_npu.kernels import get_kernel, load_custom_kernels
 from musmith_npu.model import Qwen3MoEModel
 from musmith_npu.moe import dynamic_quant_per_token
@@ -280,6 +280,7 @@ def _forward_moe_regime2(
         else:
             out = moe._forward_grouped_prefill_bf16(x_2d, topk_weights, topk_indices)
 
+    out = all_reduce_sum(out, moe.ctx)
     return out.view(orig_shape)
 
 
@@ -318,10 +319,14 @@ class EnterpriseReplicaWorker:
         self.model = model
         self.cfg = cfg
         self.replica_id = replica_id
+        self.tp_size = model.ctx.world_size
+        self.tp_rank = model.ctx.rank
         self.device = model.ctx.device
         self.dtype = model.dtype
         self.max_slots = max_slots
         self.max_graph_batch = min(max_graph_batch, max_slots)
+        # Optional lockstep pipes from tp_rank=0 to tp_rank=1..tp_size-1 for TP>1 replicas
+        self.tp_follower_pipes: List[object] = []
         # Reserve the final index (max_seq_len - 1) as an isolated dummy KV sink for inactive /
         # mid-prefill slots inside padded ACLGraph buckets so their valid [0..max_seq_len-2] KV
         # prefix is NEVER overwritten while max_seq_len stays 128-aligned for CANN FIA!
@@ -354,11 +359,12 @@ class EnterpriseReplicaWorker:
                 anchors=bucket_anchors,
             )
 
-        # 2. Continuous Per-Request KV Slot Pool
+        # 2. Continuous Per-Request KV Slot Pool (TP-sharded KV heads: Nkv // tp_size)
+        assert cfg.num_key_value_heads % self.tp_size == 0
         self.kv_pool = ContinuousKVSlotPool(
             num_layers=cfg.num_hidden_layers,
             max_slots=max_slots,
-            local_kv_heads=cfg.num_key_value_heads,  # TP=1 owns all KV heads
+            local_kv_heads=cfg.num_key_value_heads // self.tp_size,
             max_seq_len=max_seq_len,
             head_dim=cfg.head_dim,
             dtype=self.dtype,
@@ -419,26 +425,28 @@ class EnterpriseReplicaWorker:
         use_aclgraph: bool = True,
         manifest_path: Optional[str] = None,
         verbose: bool = True,
+        ctx: Optional[DistContext] = None,
     ) -> "EnterpriseReplicaWorker":
-        if HAS_TORCH_NPU:
-            torch.npu.set_device(device_id)
-            device = torch.device(f"npu:{device_id}")
-        else:
-            device = torch.device("cpu")
+        if ctx is None:
+            if HAS_TORCH_NPU:
+                torch.npu.set_device(device_id)
+                device = torch.device(f"npu:{device_id}")
+            else:
+                device = torch.device("cpu")
+            ctx = DistContext(
+                rank=0,
+                local_rank=device_id,
+                world_size=1,
+                device=device,
+                is_npu=(device.type == "npu"),
+            )
 
         if manifest_path:
             loaded = load_custom_kernels(manifest_path)
-            if verbose and replica_id == 0:
-                print(f"[DP{replica_id}] Loaded custom ops: {loaded}", flush=True)
+            if verbose and replica_id == 0 and ctx.is_main:
+                print(f"[DP{replica_id}-TP{ctx.rank}] Loaded custom ops: {sorted(loaded.keys())}", flush=True)
 
         cfg = Qwen3MoEConfig.from_pretrained(model_dir)
-        ctx = DistContext(
-            rank=0,
-            local_rank=device_id,
-            world_size=1,
-            device=device,
-            is_npu=(device.type == "npu"),
-        )
         model = Qwen3MoEModel(
             cfg=cfg,
             ctx=ctx,
@@ -448,7 +456,7 @@ class EnterpriseReplicaWorker:
             quant=quant,
         )
         load_qwen3_moe_weights(
-            model, model_dir, cfg, ctx, dtype=dtype, quant=quant, verbose=(verbose and replica_id == 0)
+            model, model_dir, cfg, ctx, dtype=dtype, quant=quant, verbose=(verbose and replica_id == 0 and ctx.is_main)
         )
         worker = cls(
             model=model,
@@ -467,7 +475,7 @@ class EnterpriseReplicaWorker:
             use_aclgraph=use_aclgraph,
         )
         if worker.use_aclgraph:
-            worker.warmup_and_capture_all_buckets(verbose=(verbose and replica_id == 0))
+            worker.warmup_and_capture_all_buckets(verbose=(verbose and replica_id == 0 and ctx.is_main))
         return worker
 
     # ---------------- Core Model Forward Paths ----------------
@@ -523,6 +531,7 @@ class EnterpriseReplicaWorker:
             )
             attn_out = attn_out.transpose(1, 2).contiguous().view(1, s_chunk, layer.q_local_dim)
             attn_out = layer._proj_o(attn_out)
+            attn_out = all_reduce_sum(attn_out, self.model.ctx)
 
             normed_moe, residual = fused_add_rms_norm(
                 attn_out, residual, layer.post_attention_layernorm_weight, layer.eps
@@ -644,8 +653,9 @@ class EnterpriseReplicaWorker:
                 )
 
             attn_out_flat = torch.cat(attn_parts, dim=0)  # [T_total, q_local_dim]
-            # Single batched O-Proj + Post-Attn RMSNorm + W8A8 MoE across ALL T_total tokens!
+            # Single batched O-Proj + TP AllReduce + Post-Attn RMSNorm + MoE across ALL T_total tokens!
             attn_out_flat = layer._proj_o(attn_out_flat)
+            attn_out_flat = all_reduce_sum(attn_out_flat, self.model.ctx)
             normed_moe, residual = fused_add_rms_norm(
                 attn_out_flat, residual, layer.post_attention_layernorm_weight, layer.eps
             )
@@ -771,6 +781,7 @@ class EnterpriseReplicaWorker:
             )
             attn_out = attn_out.transpose(1, 2).contiguous().view(b_bkt, 1, layer.q_local_dim)
             attn_out = layer._proj_o(attn_out)
+            attn_out = all_reduce_sum(attn_out, self.model.ctx)
 
             normed_moe, residual = fused_add_rms_norm(
                 attn_out, residual, layer.post_attention_layernorm_weight, layer.eps
@@ -833,7 +844,13 @@ class EnterpriseReplicaWorker:
                 flush=True,
             )
 
+    def _broadcast_tp_cmd(self, cmd) -> None:
+        for conn in self.tp_follower_pipes:
+            conn.send(cmd)
+
     def reset_state(self) -> None:
+        if self.tp_rank == 0 and self.tp_follower_pipes:
+            self._broadcast_tp_cmd(("RESET",))
         self.kv_pool.k_cache.zero_()
         self.kv_pool.v_cache.zero_()
         self.kv_pool.occupied = [False] * self.max_slots
@@ -849,6 +866,8 @@ class EnterpriseReplicaWorker:
         self.completed_results.clear()
 
     def _init_slot_mask_after_prefill(self, slot_id: int, prompt_len: int) -> None:
+        if self.tp_rank == 0 and self.tp_follower_pipes:
+            self._broadcast_tp_cmd(("INIT_MASK", slot_id, prompt_len))
         self.slot_bool_mask[slot_id, :, :, :prompt_len] = False
         self.slot_bool_mask[slot_id, :, :, prompt_len:] = True
         if self.slot_add_mask is not None:
@@ -856,11 +875,64 @@ class EnterpriseReplicaWorker:
             self.slot_add_mask[slot_id, :, :, prompt_len:] = -1e4
 
     def _clear_slot_mask(self, slot_id: int) -> None:
+        if self.tp_rank == 0 and self.tp_follower_pipes:
+            self._broadcast_tp_cmd(("CLEAR_MASK", slot_id))
         self.slot_bool_mask[slot_id, :, :, :] = True
         self.slot_bool_mask[slot_id, :, :, self.scratch_pos] = False
         if self.slot_add_mask is not None:
             self.slot_add_mask[slot_id, :, :, :] = -1e4
             self.slot_add_mask[slot_id, :, :, self.scratch_pos] = 0.0
+
+    def execute_decode_batch(
+        self,
+        b_run: int,
+        use_bucket: bool,
+        tok_list: List[int],
+        pos_list: List[int],
+    ) -> List[int]:
+        """Execute one lockstep decode batch (called identically on tp_rank=0 and tp_rank>0)."""
+        if use_bucket:
+            state = self._get_or_init_bucket(b_run)
+            tok_buf = state.token_ids
+            pos_buf = state.positions
+            use_graph = state.graph is not None
+        else:
+            state = None
+            tok_buf = self._overflow_token_ids[:b_run]
+            pos_buf = self._overflow_positions[:b_run]
+            use_graph = False
+
+        tok_buf.copy_(torch.tensor(tok_list, dtype=torch.long).view(b_run, 1), non_blocking=False)
+        pos_buf.copy_(torch.tensor(pos_list, dtype=torch.long), non_blocking=False)
+
+        idx_4d = pos_buf.view(b_run, 1, 1, 1)
+        self.slot_bool_mask[:b_run].scatter_(3, idx_4d, False)
+        if self.slot_add_mask is not None:
+            self.slot_add_mask[:b_run].scatter_(3, idx_4d, 0.0)
+
+        if use_graph and state is not None:
+            state.graph.replay()
+            return state.out_tokens.tolist()
+        out = self.forward_decode_varpos(tok_buf, pos_buf, b_bkt=b_run)
+        return out.tolist()
+
+    def run_tp_follower_loop(self, pipe_conn) -> None:
+        """Deterministic lockstep execution loop for tp_rank > 0 inside a TP>1 replica."""
+        while True:
+            cmd = pipe_conn.recv()
+            tag = cmd[0]
+            if tag == "SHUTDOWN":
+                return
+            elif tag == "RESET":
+                self.reset_state()
+            elif tag == "INIT_MASK":
+                self._init_slot_mask_after_prefill(cmd[1], cmd[2])
+            elif tag == "CLEAR_MASK":
+                self._clear_slot_mask(cmd[1])
+            elif tag == "PREFILL":
+                self.forward_batched_chunk_prefill(cmd[1], return_logits=False)
+            elif tag == "DECODE":
+                self.execute_decode_batch(cmd[1], cmd[2], cmd[3], cmd[4])
 
     # ---------------- Continuous Batching + Chunked Prefill Scheduler ----------------
 
@@ -940,6 +1012,8 @@ class EnterpriseReplicaWorker:
 
         self.prefilling_queue = remaining_queue
 
+        if self.tp_rank == 0 and self.tp_follower_pipes:
+            self._broadcast_tp_cmd(("PREFILL", batch_items))
         next_toks = self.forward_batched_chunk_prefill(batch_items, return_logits=False)
         next_tok_list = next_toks.tolist() if next_toks is not None else []
         now = time.perf_counter()
@@ -972,19 +1046,11 @@ class EnterpriseReplicaWorker:
         b_bkt = select_bucket(span, self.buckets)
 
         if b_bkt is not None:
-            # Tier-2: Captured Static ACLGraph Bucket (<= 7 Streams, zero host launch tax)
-            state = self._get_or_init_bucket(b_bkt)
             b_run = b_bkt
-            tok_buf = state.token_ids
-            pos_buf = state.positions
-            use_graph = state.graph is not None
+            use_bucket = True
         else:
-            # Tier-3: Extreme Burst Overflow (span > max_graph_batch) -> Exact-Size Zero-Pad Eager Decode!
-            # Avoids EE1023 Stream exhaustion AND avoids forcing requests 33..48 to stall in waiting_queue!
             b_run = span
-            tok_buf = self._overflow_token_ids[:b_run]
-            pos_buf = self._overflow_positions[:b_run]
-            use_graph = False
+            use_bucket = False
             self.stats_overflow_steps += 1
 
         tok_list = [0] * b_run
@@ -993,26 +1059,9 @@ class EnterpriseReplicaWorker:
             tok_list[slot_id] = req.generated_ids[-1]
             pos_list[slot_id] = self.kv_pool.seq_lens[slot_id]
 
-        # Tiny H2D copy (<= 48 int64s = 384 bytes)
-        tok_buf.copy_(
-            torch.tensor(tok_list, dtype=torch.long).view(b_run, 1), non_blocking=False
-        )
-        pos_buf.copy_(
-            torch.tensor(pos_list, dtype=torch.long), non_blocking=False
-        )
-
-        # Unmask newly written position for every active slot in ONE vectorized device scatter!
-        idx_4d = pos_buf.view(b_run, 1, 1, 1)
-        self.slot_bool_mask[:b_run].scatter_(3, idx_4d, False)
-        if self.slot_add_mask is not None:
-            self.slot_add_mask[:b_run].scatter_(3, idx_4d, 0.0)
-
-        if use_graph:
-            state.graph.replay()
-            next_toks = state.out_tokens.tolist()
-        else:
-            out = self.forward_decode_varpos(tok_buf, pos_buf, b_bkt=b_run)
-            next_toks = out.tolist()
+        if self.tp_rank == 0 and self.tp_follower_pipes:
+            self._broadcast_tp_cmd(("DECODE", b_run, use_bucket, tok_list, pos_list))
+        next_toks = self.execute_decode_batch(b_run, use_bucket, tok_list, pos_list)
 
         now = time.perf_counter()
         self.stats_decode_steps += 1
