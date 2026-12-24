@@ -91,6 +91,9 @@ def _worker_process_main(
         if tp_size > 1:
             os.environ["MASTER_ADDR"] = "127.0.0.1"
             os.environ["MASTER_PORT"] = str(master_port)
+            # Isolate each DP replica's HCCL listening port range to prevent EI0019 port-60000 collision!
+            hccl_base = int(os.environ.get("HCCL_IF_BASE_PORT", "60000"))
+            os.environ["HCCL_IF_BASE_PORT"] = str(hccl_base + replica_id * 100)
             dist.init_process_group(backend=dist_backend, rank=tp_rank, world_size=tp_size)
 
         ctx = DistContext(

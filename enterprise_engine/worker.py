@@ -365,10 +365,13 @@ def _forward_prefill_fused_gmm_bf16(
     topk_weights: torch.Tensor,
     topk_indices: torch.Tensor,
 ) -> torch.Tensor:
-    """Fast Stage-5B Prefill BF16 MoE using CANN fused npu_moe_token_permute/unpermute!"""
+    """Fast Stage-5B Prefill BF16 MoE using CANN fused npu_moe_token_permute/unpermute (ACLGraph-safe!)."""
     idx_i32 = topk_indices.to(torch.int32)
     x_perm, row_idx = torch_npu.npu_moe_token_permute(x_2d, idx_i32)
-    group_list = torch.bincount(idx_i32.reshape(-1), minlength=moe.num_experts).to(torch.int64)
+    # Use scatter_add_ instead of torch.bincount (bincount triggers LocalScalarDense D2H sync, illegal in ACLGraph!)
+    flat_idx = topk_indices.reshape(-1)
+    group_list = torch.zeros(moe.num_experts, dtype=torch.int64, device=x_2d.device)
+    group_list.scatter_add_(0, flat_idx, torch.ones_like(flat_idx, dtype=torch.int64))
 
     gate_up = torch_npu.npu_grouped_matmul(
         [x_perm], [moe.w_gate_up], bias=None, group_list=group_list,
@@ -388,11 +391,13 @@ def _forward_prefill_fused_gmm_w8a8(
     topk_weights: torch.Tensor,
     topk_indices: torch.Tensor,
 ) -> torch.Tensor:
-    """Fast Stage-5B Prefill W8A8 MoE using CANN fused npu_moe_token_permute/unpermute!"""
+    """Fast Stage-5B Prefill W8A8 MoE using CANN fused npu_moe_token_permute/unpermute (ACLGraph-safe!)."""
     idx_i32 = topk_indices.to(torch.int32)
     x_perm, row_idx = torch_npu.npu_moe_token_permute(x_2d, idx_i32)
     xq_perm, xsc_perm = dynamic_quant_per_token(x_perm)
-    group_list = torch.bincount(idx_i32.reshape(-1), minlength=moe.num_experts).to(torch.int64)
+    flat_idx = topk_indices.reshape(-1)
+    group_list = torch.zeros(moe.num_experts, dtype=torch.int64, device=x_2d.device)
+    group_list.scatter_add_(0, flat_idx, torch.ones_like(flat_idx, dtype=torch.int64))
 
     gate_up = torch_npu.npu_grouped_matmul(
         [xq_perm], [moe.w_gate_up_i8], bias=None,
