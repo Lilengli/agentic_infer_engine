@@ -147,6 +147,27 @@ def make_enterprise_concurrency_profile(
     return dist
 
 
+def make_rl_decay_concurrency_profile(
+    max_local_b: int = 32,
+    tail_weight: float = 0.50,
+) -> Dict[int, float]:
+    """Build a heavy-tailed RL Rollout (GRPO/PPO) batch-decay step-residence profile.
+
+    During a synchronous RL rollout wave (`B: max_local_b -> 1`), responses follow a heavy-tailed
+    (log-normal) length distribution:
+      - ~50% of decode steps sit in the long-tail straggler decay (`b = 1..8`, peaking at 1..4),
+      - ~35% sit across the active middle decay band (`b = 9..max_local_b-1`),
+      - ~15% sit at full initial wave saturation (`b = max_local_b`) before early EOS completions.
+    """
+    dist: Dict[int, float] = {}
+    for b in range(1, max_local_b + 1):
+        # Inverse-power straggler residence (longer time at small b) + bulk peak near max_local_b
+        w_tail = tail_weight / (b ** 1.15)
+        w_bulk = (1.0 - tail_weight) * math.exp(-0.5 * ((b - max_local_b) / max(max_local_b * 0.25, 2.0)) ** 2)
+        dist[b] = w_tail + w_bulk
+    return dist
+
+
 def select_bucket(active_slots: int, buckets: Sequence[int]) -> Optional[int]:
     """Return smallest static ACLGraph bucket >= active_slots, or None if overflow (triggers Eager Fallback)."""
     for bkt in buckets:

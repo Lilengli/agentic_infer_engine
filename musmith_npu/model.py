@@ -303,6 +303,39 @@ class Qwen3MoEModel(nn.Module):
         local_logits = self._lm_head_local(last_hidden)
         return all_gather_concat(local_logits, self.ctx, dim=-1)
 
+    def _lm_head_topk_for_sampling(
+        self,
+        last_hidden: torch.Tensor,
+        top_k_cand: int = 64,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """ACLGraph-safe vocab-sharded Top-K candidates + exact full-vocab logsumexp for RL sampling.
+
+        Exchanges ONLY [B, top_k_cand] values/indices + [B, 1] logsumexp across TP ranks (~10 KB vs
+        600 KB full-vocab all_gather!) while preserving the EXACT full-151,936-vocab logsumexp
+        denominator for PPO/GRPO per-token logprobs!
+
+        Returns:
+            cand_logits: [B, k_eff] float32 descending logits
+            cand_ids:    [B, k_eff] int64 global vocab token IDs
+            global_lse:  [B] float32 exact logsumexp over full vocab_size
+        """
+        local_logits = self._lm_head_local(last_hidden).float()  # [B, vocab_local]
+        k_eff = min(int(top_k_cand), int(local_logits.shape[-1]))
+        local_lse = torch.logsumexp(local_logits, dim=-1, keepdim=True)  # [B, 1]
+        local_vals, local_idx = torch.topk(local_logits, k=k_eff, dim=-1, sorted=True)
+        global_idx = local_idx + (self.ctx.rank * self.vocab_local)
+
+        if self.ctx.world_size == 1:
+            return local_vals, global_idx, local_lse.squeeze(-1)
+
+        all_lse = all_gather_concat(local_lse, self.ctx, dim=-1)     # [B, TP]
+        global_lse = torch.logsumexp(all_lse, dim=-1)                # [B]
+        all_vals = all_gather_concat(local_vals, self.ctx, dim=-1)   # [B, TP * k_eff]
+        all_idx = all_gather_concat(global_idx, self.ctx, dim=-1)    # [B, TP * k_eff]
+        top_vals, top_pos = torch.topk(all_vals, k=k_eff, dim=-1, sorted=True)
+        top_ids = all_idx.gather(-1, top_pos)
+        return top_vals, top_ids, global_lse
+
     @torch.inference_mode()
     def forward_prefill(
         self,

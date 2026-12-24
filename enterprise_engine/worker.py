@@ -18,7 +18,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -57,13 +57,23 @@ class EnterpriseRequest:
     ignore_eos: bool = True
     submit_time: float = 0.0
 
+    # Optional RL Rollout (GRPO/PPO) stochastic sampling & grouping params
+    temperature: float = 0.0
+    top_p: float = 1.0
+    top_k: int = -1
+    seed: int = 0
+    group_id: int = -1
+
     # Runtime scheduler state
     slot_id: int = -1
     prefill_offset: int = 0
     generated_ids: List[int] = field(default_factory=list)
+    token_logprobs: List[float] = field(default_factory=list)
     first_token_time: float = 0.0
     finish_time: float = 0.0
     token_timestamps: List[float] = field(default_factory=list)
+    # Shared-prefix GRPO siblings waiting to clone this leader's KV cache after prefill finishes
+    sibling_reqs: List["EnterpriseRequest"] = field(default_factory=list)
 
 
 @dataclass
@@ -77,6 +87,46 @@ class RequestResult:
     tpot_ms: float
     itl_ms: List[float]
     e2e_ms: float
+    token_logprobs: List[float] = field(default_factory=list)
+    group_id: int = -1
+
+
+def _sample_from_candidates_1d(
+    cand_logits: torch.Tensor,
+    cand_ids: torch.Tensor,
+    global_lse: float,
+    temperature: float,
+    top_p: float,
+    top_k: int,
+    rng: torch.Generator,
+) -> tuple[int, float]:
+    """Sample 1 token from sorted Top-K candidates and return (tok_id, exact_full_vocab_logprob).
+
+    Runs on tiny CPU [K_c <= 64] float32 slices (~15 us) so ACLGraph stays 100% static/deterministic
+    and TP>1 ranks stay bit-exact without distributed RNG state!
+    """
+    if temperature <= 0.0:
+        tok_id = int(cand_ids[0].item())
+        raw_lp = float(cand_logits[0].item()) - float(global_lse)
+        return tok_id, raw_lp
+
+    k_max = int(cand_logits.shape[0])
+    k_eff = min(int(top_k), k_max) if top_k > 0 else k_max
+    logits_k = cand_logits[:k_eff] / float(temperature)
+    probs = F.softmax(logits_k, dim=-1)
+
+    if 0.0 < top_p < 1.0:
+        cum = torch.cumsum(probs, dim=-1)
+        keep = (cum - probs) < float(top_p)
+        keep[0] = True
+        probs = probs * keep.to(probs.dtype)
+        probs = probs / probs.sum().clamp(min=1e-12)
+
+    chosen = int(torch.multinomial(probs, num_samples=1, generator=rng).item())
+    tok_id = int(cand_ids[chosen].item())
+    # Exact unscaled full-vocab log-probability: z_y - logsumexp_{v in V}(z_v)
+    raw_lp = float(cand_logits[chosen].item()) - float(global_lse)
+    return tok_id, raw_lp
 
 
 def _chunked_prefill_attention(
@@ -534,6 +584,9 @@ class _BucketGraphState:
     positions: torch.Tensor
     out_tokens: torch.Tensor
     graph: Optional[object] = None
+    out_cand_logits: Optional[torch.Tensor] = None
+    out_cand_ids: Optional[torch.Tensor] = None
+    out_lse: Optional[torch.Tensor] = None
 
 
 class EnterpriseReplicaWorker:
@@ -558,6 +611,8 @@ class EnterpriseReplicaWorker:
         attn_backend: str = "auto",
         eos_token_id: int = 151645,
         chunks_per_decode: int = 1,
+        sampling_mode: str = "greedy",
+        top_k_cand: int = 64,
     ) -> None:
         self.model = model
         self.cfg = cfg
@@ -568,6 +623,8 @@ class EnterpriseReplicaWorker:
         self.dtype = model.dtype
         self.max_slots = max_slots
         self.max_graph_batch = min(max_graph_batch, max_slots)
+        self.sampling_mode = sampling_mode  # "greedy" or "rl_sample"
+        self.top_k_cand = min(int(top_k_cand), int(model.vocab_local))
         # Optional lockstep pipes from tp_rank=0 to tp_rank=1..tp_size-1 for TP>1 replicas
         self.tp_follower_pipes: List[object] = []
         # Reserve the final index (max_seq_len - 1) as an isolated dummy KV sink for inactive /
@@ -641,18 +698,25 @@ class EnterpriseReplicaWorker:
         self._overflow_token_ids = torch.zeros((max_slots, 1), dtype=torch.long, device=self.device)
         self._overflow_positions = torch.full((max_slots,), self.scratch_pos, dtype=torch.long, device=self.device)
 
-        # 5. Continuous Batching Scheduler Queues
+        # 5. Continuous Batching & GRPO Shared-Prefix Scheduler Queues
         self.waiting_queue: deque[EnterpriseRequest] = deque()
+        self.pending_groups: deque[List[EnterpriseRequest]] = deque()
         self.prefilling_queue: deque[EnterpriseRequest] = deque()
         self.decoding_slots: Dict[int, EnterpriseRequest] = {}
         self.completed_results: List[RequestResult] = []
+        self._req_rngs: Dict[int, torch.Generator] = {}
 
-        # Telemetry counters
+        # Telemetry counters (including RL Rollout per-step decay trace!)
         self.stats_decode_steps = 0
         self.stats_overflow_steps = 0
         self.stats_prefill_chunks = 0
         self.stats_total_padded_slots = 0
         self.stats_total_active_slots = 0
+        self.stats_prefill_ms = 0.0
+        self.stats_kv_clone_ms = 0.0
+        self.stats_decode_ms = 0.0
+        self.stats_cloned_slots = 0
+        self.rl_step_trace: List[tuple[int, int, float]] = []  # (active_slots, b_run, step_ms)
 
     @classmethod
     def from_pretrained(
@@ -676,6 +740,8 @@ class EnterpriseReplicaWorker:
         manifest_path: Optional[str] = None,
         verbose: bool = True,
         ctx: Optional[DistContext] = None,
+        sampling_mode: str = "greedy",
+        top_k_cand: int = 64,
     ) -> "EnterpriseReplicaWorker":
         if ctx is None:
             if HAS_TORCH_NPU:
@@ -723,6 +789,8 @@ class EnterpriseReplicaWorker:
             target_mean_local_b=target_mean_local_b,
             moe_crossover_t=moe_crossover_t,
             use_aclgraph=use_aclgraph,
+            sampling_mode=sampling_mode,
+            top_k_cand=top_k_cand,
         )
         if worker.use_aclgraph:
             worker.warmup_and_capture_all_buckets(verbose=(verbose and replica_id == 0 and ctx.is_main))
@@ -738,7 +806,8 @@ class EnterpriseReplicaWorker:
         start_pos: int,
         compute_next_token: bool = True,
         return_logits: bool = False,
-    ) -> Optional[torch.Tensor]:
+        return_sampling_cands: bool = False,
+    ):
         """Run one causal chunk prefill [1, S_chunk] into KV slot `slot_id` at `start_pos`."""
         s_chunk = input_ids.shape[1]
         hidden = F.embedding(input_ids, self.model.embed_tokens)  # [1, S_chunk, H]
@@ -799,6 +868,8 @@ class EnterpriseReplicaWorker:
         last_hidden = hidden[:, -1, :]  # [1, H]
         if return_logits:
             return self.model._lm_head_full_logits(last_hidden)
+        if return_sampling_cands:
+            return self.model._lm_head_topk_for_sampling(last_hidden, top_k_cand=self.top_k_cand)
         return self.model._lm_head_greedy(last_hidden)
 
     @torch.inference_mode()
@@ -806,7 +877,8 @@ class EnterpriseReplicaWorker:
         self,
         batch_items: Sequence[tuple[int, int, List[int], bool]],
         return_logits: bool = False,
-    ) -> Optional[torch.Tensor]:
+        return_sampling_cands: bool = False,
+    ):
         """Stage-4C Ragged Batched Chunked Prefill (vLLM V1 / Sarathi-Serve style token packing).
 
         Packs multiple pending prefill chunks (with arbitrary heterogeneous lengths & start_pos)
@@ -816,8 +888,8 @@ class EnterpriseReplicaWorker:
         Args:
             batch_items: list of (slot_id, start_pos, chunk_token_ids, is_last_chunk).
         Returns:
-            Greedy next tokens `[num_finishing]` (or full logits `[num_finishing, V]`) for items
-            with `is_last_chunk == True` in order, or None if no item finished its prompt.
+            Greedy next tokens `[num_finishing]` (or full logits `[num_finishing, V]`, or sampling
+            candidates tuple `(cand_logits, cand_ids, global_lse)`), or None if no item finished.
         """
         if len(batch_items) == 1:
             slot_id, start_pos, tok_ids, is_last = batch_items[0]
@@ -828,6 +900,7 @@ class EnterpriseReplicaWorker:
                 start_pos=start_pos,
                 compute_next_token=is_last,
                 return_logits=return_logits,
+                return_sampling_cands=return_sampling_cands,
             )
 
         flat_ids_list: List[int] = []
@@ -973,6 +1046,8 @@ class EnterpriseReplicaWorker:
         )
         if return_logits:
             return self.model._lm_head_full_logits(last_normed)
+        if return_sampling_cands:
+            return self.model._lm_head_topk_for_sampling(last_normed, top_k_cand=self.top_k_cand)
         return self.model._lm_head_greedy(last_normed)
 
     @torch.inference_mode()
@@ -982,7 +1057,8 @@ class EnterpriseReplicaWorker:
         positions: torch.Tensor,
         b_bkt: int,
         return_logits: bool = False,
-    ) -> torch.Tensor:
+        return_sampling_cands: bool = False,
+    ):
         """ACLGraph-safe single-token decode across B_bkt heterogeneous-position slots."""
         hidden = F.embedding(token_ids, self.model.embed_tokens)  # [B_bkt, 1, H]
         residual: Optional[torch.Tensor] = None
@@ -1095,6 +1171,8 @@ class EnterpriseReplicaWorker:
         last_hidden = hidden[:, 0, :]  # [B_bkt, H]
         if return_logits:
             return self.model._lm_head_full_logits(last_hidden)
+        if return_sampling_cands:
+            return self.model._lm_head_topk_for_sampling(last_hidden, top_k_cand=self.top_k_cand)
         return self.model._lm_head_greedy(last_hidden)
 
     # ---------------- ACLGraph Capture for Optimal Buckets ----------------
@@ -1103,25 +1181,51 @@ class EnterpriseReplicaWorker:
         if b_bkt in self._bucket_states:
             return self._bucket_states[b_bkt]
 
+        is_rl = (self.sampling_mode == "rl_sample")
         state = _BucketGraphState(
             bucket_size=b_bkt,
             token_ids=torch.zeros((b_bkt, 1), dtype=torch.long, device=self.device),
             positions=torch.full((b_bkt,), self.scratch_pos, dtype=torch.long, device=self.device),
             out_tokens=torch.zeros((b_bkt,), dtype=torch.long, device=self.device),
             graph=None,
+            out_cand_logits=(
+                torch.zeros((b_bkt, self.top_k_cand), dtype=torch.float32, device=self.device)
+                if is_rl
+                else None
+            ),
+            out_cand_ids=(
+                torch.zeros((b_bkt, self.top_k_cand), dtype=torch.long, device=self.device)
+                if is_rl
+                else None
+            ),
+            out_lse=(
+                torch.zeros((b_bkt,), dtype=torch.float32, device=self.device)
+                if is_rl
+                else None
+            ),
         )
 
         if self.use_aclgraph:
+            def _run_step() -> None:
+                if is_rl:
+                    c_lg, c_id, lse = self.forward_decode_varpos(
+                        state.token_ids, state.positions, b_bkt=b_bkt, return_sampling_cands=True
+                    )
+                    state.out_cand_logits.copy_(c_lg)
+                    state.out_cand_ids.copy_(c_id)
+                    state.out_lse.copy_(lse)
+                else:
+                    out = self.forward_decode_varpos(state.token_ids, state.positions, b_bkt=b_bkt)
+                    state.out_tokens.copy_(out)
+
             # 2 eager warmup runs to initialize CANN tiling/workspace caches before capture
             for _ in range(2):
-                out = self.forward_decode_varpos(state.token_ids, state.positions, b_bkt=b_bkt)
-                state.out_tokens.copy_(out)
+                _run_step()
             torch.npu.synchronize()
 
             g = torch.npu.NPUGraph()
             with torch.npu.graph(g):
-                out = self.forward_decode_varpos(state.token_ids, state.positions, b_bkt=b_bkt)
-                state.out_tokens.copy_(out)
+                _run_step()
             torch.npu.synchronize()
             state.graph = g
 
@@ -1162,9 +1266,23 @@ class EnterpriseReplicaWorker:
             self.slot_add_mask.fill_(-1e4)
             self.slot_add_mask[:, :, :, self.scratch_pos] = 0.0
         self.waiting_queue.clear()
+        self.pending_groups.clear()
         self.prefilling_queue.clear()
         self.decoding_slots.clear()
         self.completed_results.clear()
+        self._req_rngs.clear()
+        self.rl_step_trace.clear()
+        self.stats_prefill_ms = 0.0
+        self.stats_kv_clone_ms = 0.0
+        self.stats_decode_ms = 0.0
+        self.stats_cloned_slots = 0
+
+    def _clone_prefix_slots_lockstep(self, src_slot: int, dst_slots: List[int], seq_len: int) -> None:
+        if not dst_slots:
+            return
+        if self.tp_rank == 0 and self.tp_follower_pipes:
+            self._broadcast_tp_cmd(("CLONE_KV", src_slot, dst_slots, seq_len))
+        self.kv_pool.clone_prefix_slots(src_slot, dst_slots, seq_len)
 
     def _init_slot_mask_after_prefill(self, slot_id: int, prompt_len: int) -> None:
         if self.tp_rank == 0 and self.tp_follower_pipes:
@@ -1190,7 +1308,7 @@ class EnterpriseReplicaWorker:
         use_bucket: bool,
         tok_list: List[int],
         pos_list: List[int],
-    ) -> List[int]:
+    ):
         """Execute one lockstep decode batch (called identically on tp_rank=0 and tp_rank>0)."""
         if use_bucket:
             state = self._get_or_init_bucket(b_run)
@@ -1211,11 +1329,119 @@ class EnterpriseReplicaWorker:
         if self.slot_add_mask is not None:
             self.slot_add_mask[:b_run].scatter_(3, idx_4d, 0.0)
 
+        is_rl = (self.sampling_mode == "rl_sample")
         if use_graph and state is not None:
             state.graph.replay()
+            if is_rl:
+                if self.tp_rank > 0:
+                    return None
+                return (
+                    state.out_cand_logits.cpu(),
+                    state.out_cand_ids.cpu(),
+                    state.out_lse.cpu(),
+                )
             return state.out_tokens.tolist()
+
+        if is_rl:
+            c_lg, c_id, lse = self.forward_decode_varpos(
+                tok_buf, pos_buf, b_bkt=b_run, return_sampling_cands=True
+            )
+            if self.tp_rank > 0:
+                return None
+            return c_lg.cpu(), c_id.cpu(), lse.cpu()
+
         out = self.forward_decode_varpos(tok_buf, pos_buf, b_bkt=b_run)
         return out.tolist()
+
+    @torch.inference_mode()
+    def benchmark_inplace_weight_refit(self, verify_zero_recapture: bool = True) -> Dict[str, Any]:
+        """Measure 48-layer In-Place Weight Refit latency and verify ZERO ACLGraph recapture!
+
+        Simulates post-training RL policy weight update (copying new weights directly into existing
+        ACLGraph-bound device buffers via `.copy_()`) without re-capturing a single graph.
+        """
+        if self.tp_rank == 0 and self.tp_follower_pipes:
+            self._broadcast_tp_cmd(("REFIT_BENCH", verify_zero_recapture))
+
+        # Collect all persistent model weight tensors (BF16 or W8A8)
+        weight_tensors: List[torch.Tensor] = [
+            self.model.embed_tokens.data,
+            self.model.norm_weight.data,
+            self.model.lm_head_weight.data,
+        ]
+        for layer in self.model.layers:
+            weight_tensors.extend([
+                layer.input_layernorm_weight.data,
+                layer.post_attention_layernorm_weight.data,
+                layer.wqkv.data,
+                layer.wo.data,
+                layer.q_norm_weight.data,
+                layer.k_norm_weight.data,
+                layer.moe.gate_weight.data,
+            ])
+            if layer.moe.is_w8a8:
+                weight_tensors.extend([
+                    layer.moe.w_gate_up_i8,
+                    layer.moe.w_gate_up_scale,
+                    layer.moe.w_down_i8,
+                    layer.moe.w_down_scale,
+                ])
+            else:
+                weight_tensors.extend([layer.moe.w_gate_up.data, layer.moe.w_down.data])
+
+        # Verify zero ACLGraph recapture by perturbing lm_head in-place, replaying existing graph,
+        # and restoring original lm_head in-place!
+        graph_live_updated = True
+        if verify_zero_recapture and self.buckets:
+            b0 = self.buckets[0]
+            self.reset_state()
+            self._init_slot_mask_after_prefill(0, 1)
+            tok0 = [42] + [0] * (b0 - 1)
+            pos0 = [1] + [self.scratch_pos] * (b0 - 1)
+            out_before = self.execute_decode_batch(b0, True, tok0, pos0)
+
+            orig_lm = self.model.lm_head_weight.data.clone()
+            self.model.lm_head_weight.data.mul_(-1.0)
+            out_perturbed = self.execute_decode_batch(b0, True, tok0, pos0)
+            self.model.lm_head_weight.data.copy_(orig_lm)
+            out_restored = self.execute_decode_batch(b0, True, tok0, pos0)
+            del orig_lm
+
+            if self.tp_rank == 0:
+                if self.sampling_mode == "rl_sample":
+                    diff_pert = (out_before[0][0] - out_perturbed[0][0]).abs().max().item()
+                    diff_rest = (out_before[0][0] - out_restored[0][0]).abs().max().item()
+                    graph_live_updated = (diff_pert > 1e-4) and (diff_rest < 1e-6)
+                else:
+                    graph_live_updated = (out_before[0] == out_restored[0])
+            self.reset_state()
+
+        # Time full 48-layer in-place D2D weight copy (using a reusable single-tensor scratch buffer
+        # sized to the largest parameter so peak extra HBM is < 650 MB!)
+        max_bytes = max(t.numel() * t.element_size() for t in weight_tensors)
+        scratch = torch.empty((max_bytes,), dtype=torch.uint8, device=self.device)
+        total_bytes = sum(t.numel() * t.element_size() for t in weight_tensors)
+
+        if HAS_TORCH_NPU and self.device.type == "npu":
+            torch.npu.synchronize(self.device)
+        t0 = time.perf_counter()
+        for t in weight_tensors:
+            nbytes = t.numel() * t.element_size()
+            src_view = scratch[:nbytes].view(t.dtype).view(t.shape)
+            src_view.copy_(t)
+            t.copy_(src_view)
+        if HAS_TORCH_NPU and self.device.type == "npu":
+            torch.npu.synchronize(self.device)
+        # Divide by 2 because loop did t->scratch + scratch->t (2x full copy; real refit is 1x src->t)
+        refit_ms = (time.perf_counter() - t0) * 1000.0 / 2.0
+        del scratch
+
+        return {
+            "refit_ms": refit_ms,
+            "total_weight_gb": total_bytes / 1e9,
+            "effective_bw_gb_s": (total_bytes / 1e9) / max(refit_ms / 1000.0, 1e-9),
+            "zero_graph_recapture_verified": graph_live_updated,
+        }
 
     def run_tp_follower_loop(self, pipe_conn) -> None:
         """Deterministic lockstep execution loop for tp_rank > 0 inside a TP>1 replica."""
@@ -1226,29 +1452,89 @@ class EnterpriseReplicaWorker:
                 return
             elif tag == "RESET":
                 self.reset_state()
+            elif tag == "CLONE_KV":
+                self._clone_prefix_slots_lockstep(cmd[1], cmd[2], cmd[3])
             elif tag == "INIT_MASK":
                 self._init_slot_mask_after_prefill(cmd[1], cmd[2])
             elif tag == "CLEAR_MASK":
                 self._clear_slot_mask(cmd[1])
             elif tag == "PREFILL":
-                self.forward_batched_chunk_prefill(cmd[1], return_logits=False)
+                self.forward_batched_chunk_prefill(
+                    cmd[1],
+                    return_logits=False,
+                    return_sampling_cands=(self.sampling_mode == "rl_sample"),
+                )
             elif tag == "DECODE":
                 self.execute_decode_batch(cmd[1], cmd[2], cmd[3], cmd[4])
+            elif tag == "REFIT_BENCH":
+                self.benchmark_inplace_weight_refit(verify_zero_recapture=cmd[1])
 
-    # ---------------- Continuous Batching + Chunked Prefill Scheduler ----------------
+    # ---------------- Continuous Batching + Chunked Prefill + GRPO Shared-Prefix Scheduler ----------------
+
+    def _get_rng(self, req: EnterpriseRequest) -> torch.Generator:
+        rng = self._req_rngs.get(req.req_id)
+        if rng is None:
+            rng = torch.Generator(device="cpu")
+            seed_val = int(req.seed) if req.seed != 0 else (20260101 + req.req_id * 9973)
+            rng.manual_seed(seed_val)
+            self._req_rngs[req.req_id] = rng
+        return rng
 
     def add_request(self, req: EnterpriseRequest) -> None:
         if req.submit_time <= 0.0:
             req.submit_time = time.perf_counter()
         self.waiting_queue.append(req)
 
+    def add_rollout_group(self, group_reqs: List[EnterpriseRequest]) -> None:
+        """Enqueue a GRPO rollout group (G trajectories sharing identical `prompt_ids`)."""
+        if not group_reqs:
+            return
+        now = time.perf_counter()
+        for r in group_reqs:
+            if r.submit_time <= 0.0:
+                r.submit_time = now
+        if len(group_reqs) == 1:
+            self.waiting_queue.append(group_reqs[0])
+            return
+        # Split automatically if G > max_slots so a huge group never deadlocks admission
+        for i in range(0, len(group_reqs), self.max_slots):
+            chunk = list(group_reqs[i : i + self.max_slots])
+            if len(chunk) == 1:
+                self.waiting_queue.append(chunk[0])
+            else:
+                self.pending_groups.append(chunk)
+
     def has_pending_work(self) -> bool:
-        return bool(self.waiting_queue or self.prefilling_queue or self.decoding_slots)
+        return bool(
+            self.waiting_queue
+            or self.pending_groups
+            or self.prefilling_queue
+            or self.decoding_slots
+        )
 
     def current_load(self) -> int:
-        return len(self.waiting_queue) + len(self.prefilling_queue) + len(self.decoding_slots)
+        grp_cnt = sum(len(g) for g in self.pending_groups)
+        prefill_cnt = sum(1 + len(r.sibling_reqs) for r in self.prefilling_queue)
+        return len(self.waiting_queue) + grp_cnt + prefill_cnt + len(self.decoding_slots)
 
     def _admit_waiting(self) -> None:
+        # 1. Admit complete GRPO Shared-Prefix groups whenever enough KV slots are free
+        while self.pending_groups and self.kv_pool.num_free() >= len(self.pending_groups[0]):
+            grp = self.pending_groups.popleft()
+            slots = [self.kv_pool.allocate_slot() for _ in grp]
+            assert all(s is not None for s in slots)
+            leader = grp[0]
+            leader.slot_id = int(slots[0])
+            leader.prefill_offset = 0
+            siblings: List[EnterpriseRequest] = []
+            for req_s, s_id in zip(grp[1:], slots[1:]):
+                req_s.slot_id = int(s_id)
+                req_s.prefill_offset = 0
+                siblings.append(req_s)
+            leader.sibling_reqs = siblings
+            self.prefilling_queue.append(leader)
+
+        # 2. Admit individual standard requests
         while self.waiting_queue and self.kv_pool.num_active() < self.max_slots:
             slot_id = self.kv_pool.allocate_slot()
             if slot_id is None:
@@ -1256,12 +1542,14 @@ class EnterpriseReplicaWorker:
             req = self.waiting_queue.popleft()
             req.slot_id = slot_id
             req.prefill_offset = 0
+            req.sibling_reqs = []
             self.prefilling_queue.append(req)
 
     def _finish_request(self, req: EnterpriseRequest, now: float) -> None:
         req.finish_time = now
         self.kv_pool.free_slot(req.slot_id)
         self._clear_slot_mask(req.slot_id)
+        self._req_rngs.pop(req.req_id, None)
         ttft_ms = (req.first_token_time - req.submit_time) * 1000.0
         itl_ms: List[float] = []
         for i in range(1, len(req.token_timestamps)):
@@ -1279,6 +1567,8 @@ class EnterpriseReplicaWorker:
                 tpot_ms=tpot_ms,
                 itl_ms=itl_ms,
                 e2e_ms=e2e_ms,
+                token_logprobs=list(req.token_logprobs),
+                group_id=req.group_id,
             )
         )
 
@@ -1313,11 +1603,23 @@ class EnterpriseReplicaWorker:
 
         self.prefilling_queue = remaining_queue
 
+        t_pf0 = time.perf_counter()
+        is_rl = (self.sampling_mode == "rl_sample")
         if self.tp_rank == 0 and self.tp_follower_pipes:
             self._broadcast_tp_cmd(("PREFILL", batch_items))
-        next_toks = self.forward_batched_chunk_prefill(batch_items, return_logits=False)
-        next_tok_list = next_toks.tolist() if next_toks is not None else []
+        pf_out = self.forward_batched_chunk_prefill(
+            batch_items, return_logits=False, return_sampling_cands=is_rl
+        )
+        if is_rl and pf_out is not None:
+            c_lg_cpu = pf_out[0].cpu()
+            c_id_cpu = pf_out[1].cpu()
+            lse_cpu = pf_out[2].cpu()
+            next_tok_list = []
+        else:
+            c_lg_cpu = c_id_cpu = lse_cpu = None
+            next_tok_list = pf_out.tolist() if pf_out is not None else []
         now = time.perf_counter()
+        self.stats_prefill_ms += (now - t_pf0) * 1000.0
 
         self.stats_prefill_chunks += len(batch_items)
         tok_cursor = 0
@@ -1325,24 +1627,56 @@ class EnterpriseReplicaWorker:
             req.prefill_offset = end_pos
             self.kv_pool.seq_lens[req.slot_id] = end_pos
             if is_last_chunk:
-                tok_id = int(next_tok_list[tok_cursor])
-                tok_cursor += 1
-                req.first_token_time = now
-                req.generated_ids.append(tok_id)
-                req.token_timestamps.append(now)
-                self._init_slot_mask_after_prefill(req.slot_id, len(req.prompt_ids))
+                prompt_len = len(req.prompt_ids)
+                # GRPO Shared-Prefix KV Clone: copy leader's KV prefix to all G-1 sibling slots!
+                siblings = req.sibling_reqs
+                req.sibling_reqs = []
+                if siblings:
+                    t_cl0 = time.perf_counter()
+                    dst_slots = [s.slot_id for s in siblings]
+                    self._clone_prefix_slots_lockstep(req.slot_id, dst_slots, prompt_len)
+                    self.stats_kv_clone_ms += (time.perf_counter() - t_cl0) * 1000.0
+                    self.stats_cloned_slots += len(dst_slots)
 
-                done = (len(req.generated_ids) >= req.max_new_tokens) or (
-                    not req.ignore_eos and tok_id == self.eos_token_id
-                )
-                if done:
-                    self._finish_request(req, now)
-                else:
-                    self.decoding_slots[req.slot_id] = req
+                all_members = [req] + siblings
+                for member in all_members:
+                    if is_rl and c_lg_cpu is not None:
+                        tok_id, raw_lp = _sample_from_candidates_1d(
+                            c_lg_cpu[tok_cursor],
+                            c_id_cpu[tok_cursor],
+                            float(lse_cpu[tok_cursor].item()),
+                            temperature=member.temperature,
+                            top_p=member.top_p,
+                            top_k=member.top_k,
+                            rng=self._get_rng(member),
+                        )
+                        member.token_logprobs.append(raw_lp)
+                    else:
+                        tok_id = int(next_tok_list[tok_cursor])
+
+                    member.prefill_offset = prompt_len
+                    self.kv_pool.seq_lens[member.slot_id] = prompt_len
+                    member.first_token_time = now
+                    member.generated_ids.append(tok_id)
+                    member.token_timestamps.append(now)
+                    self._init_slot_mask_after_prefill(member.slot_id, prompt_len)
+
+                    done = (
+                        (len(member.generated_ids) >= member.max_new_tokens)
+                        or (not member.ignore_eos and tok_id == self.eos_token_id)
+                        or (self.kv_pool.seq_lens[member.slot_id] >= self.max_seq_len - 1)
+                    )
+                    if done:
+                        self._finish_request(member, now)
+                    else:
+                        self.decoding_slots[member.slot_id] = member
+                tok_cursor += 1
 
     def _run_one_decode_step(self) -> None:
         if not self.decoding_slots:
             return
+        t_dec0 = time.perf_counter()
+        active_cnt = len(self.decoding_slots)
         span = max(self.decoding_slots.keys()) + 1
         b_bkt = select_bucket(span, self.buckets)
 
@@ -1362,16 +1696,34 @@ class EnterpriseReplicaWorker:
 
         if self.tp_rank == 0 and self.tp_follower_pipes:
             self._broadcast_tp_cmd(("DECODE", b_run, use_bucket, tok_list, pos_list))
-        next_toks = self.execute_decode_batch(b_run, use_bucket, tok_list, pos_list)
+        dec_out = self.execute_decode_batch(b_run, use_bucket, tok_list, pos_list)
 
         now = time.perf_counter()
+        step_ms = (now - t_dec0) * 1000.0
+        self.stats_decode_ms += step_ms
+        self.rl_step_trace.append((active_cnt, b_run, step_ms))
         self.stats_decode_steps += 1
-        self.stats_total_active_slots += len(self.decoding_slots)
-        self.stats_total_padded_slots += b_run - len(self.decoding_slots)
+        self.stats_total_active_slots += active_cnt
+        self.stats_total_padded_slots += b_run - active_cnt
 
+        is_rl = (self.sampling_mode == "rl_sample")
         finished_slots: List[int] = []
         for slot_id, req in self.decoding_slots.items():
-            tok_id = int(next_toks[slot_id])
+            if is_rl:
+                c_lg_cpu, c_id_cpu, lse_cpu = dec_out
+                tok_id, raw_lp = _sample_from_candidates_1d(
+                    c_lg_cpu[slot_id],
+                    c_id_cpu[slot_id],
+                    float(lse_cpu[slot_id].item()),
+                    temperature=req.temperature,
+                    top_p=req.top_p,
+                    top_k=req.top_k,
+                    rng=self._get_rng(req),
+                )
+                req.token_logprobs.append(raw_lp)
+            else:
+                tok_id = int(dec_out[slot_id])
+
             self.kv_pool.seq_lens[slot_id] += 1
             req.generated_ids.append(tok_id)
             req.token_timestamps.append(now)

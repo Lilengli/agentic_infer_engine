@@ -75,6 +75,30 @@ class ContinuousKVSlotPool:
     def num_active(self) -> int:
         return sum(1 for x in self.occupied if x)
 
+    def num_free(self) -> int:
+        return self.max_slots - self.num_active()
+
+    def clone_prefix_slots(
+        self,
+        src_slot: int,
+        dst_slots: List[int],
+        seq_len: int,
+    ) -> None:
+        """GRPO Shared-Prefix KV Clone: copy [0:seq_len] KV prefix across all layers in O(1) ops!
+
+        Avoids recomputing identical prompt prefill G-1 times across a GRPO rollout group.
+        """
+        if not dst_slots or seq_len <= 0:
+            return
+        if seq_len > self.max_seq_len:
+            raise ValueError(f"Clone seq_len={seq_len} exceeds max_seq_len={self.max_seq_len}")
+        src_k = self.k_cache[:, src_slot, :, :seq_len, :]
+        src_v = self.v_cache[:, src_slot, :, :seq_len, :]
+        for dst in dst_slots:
+            self.k_cache[:, dst, :, :seq_len, :].copy_(src_k)
+            self.v_cache[:, dst, :, :seq_len, :].copy_(src_v)
+            self.seq_lens[dst] = seq_len
+
     def write_chunk_prefill(
         self,
         layer_idx: int,

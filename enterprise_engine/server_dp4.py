@@ -36,6 +36,35 @@ def _percentile(values: Sequence[float], p: float) -> float:
 
 
 @dataclass
+class RLRolloutWaveMetrics:
+    num_prompts: int
+    group_size: int
+    total_trajectories: int
+    wave_time_s: float
+    total_input_tokens: int
+    total_output_tokens: int
+    effective_out_tok_s: float
+    total_tok_s: float
+    mean_out_len: float
+    p50_out_len: float
+    p90_out_len: float
+    max_out_len: float
+    pad_waste_pct: float
+    cloned_slots: int
+    buckets: List[int]
+    # Max-replica (critical-path) phase breakdown in ms
+    prefill_ms: float
+    kv_clone_ms: float
+    main_wave_ms: float      # active_slots > 8  (Regime II CompactGroupedCube)
+    main_wave_steps: int
+    mid_decay_ms: float      # 5 <= active_slots <= 8 (Regime II CompactGroupedCube)
+    mid_decay_steps: int
+    straggler_tail_ms: float # 1 <= active_slots <= 4 (Regime I IndexedCubeGemv!)
+    straggler_tail_steps: int
+    straggler_share_pct: float
+
+
+@dataclass
 class ServingBenchmarkMetrics:
     concurrency: int
     num_prompts: int
@@ -123,6 +152,8 @@ def _worker_process_main(
             manifest_path=cfg_dict.get("manifest_path", None),
             verbose=cfg_dict.get("verbose", True),
             ctx=ctx,
+            sampling_mode=cfg_dict.get("sampling_mode", "greedy"),
+            top_k_cand=cfg_dict.get("top_k_cand", 64),
         )
         if tp_size > 1:
             dist.barrier()
@@ -162,83 +193,70 @@ def _worker_process_main(
         return
 
     assert in_queue is not None
+
+    def _handle_msg(msg) -> bool:
+        """Process one coordinator command; returns False on SHUTDOWN."""
+        tag = msg[0]
+        if tag == "SHUTDOWN":
+            if worker.tp_follower_pipes:
+                worker._broadcast_tp_cmd(("SHUTDOWN",))
+            return False
+        elif tag == "RESET":
+            worker.reset_state()
+            worker.stats_decode_steps = 0
+            worker.stats_overflow_steps = 0
+            worker.stats_prefill_chunks = 0
+            worker.stats_total_padded_slots = 0
+            worker.stats_total_active_slots = 0
+            out_queue.put(("RESET_ACK", replica_id, None))
+        elif tag == "STATS":
+            out_queue.put(
+                (
+                    "STATS_ACK",
+                    replica_id,
+                    {
+                        "decode_steps": worker.stats_decode_steps,
+                        "overflow_steps": worker.stats_overflow_steps,
+                        "prefill_chunks": worker.stats_prefill_chunks,
+                        "active_slots": worker.stats_total_active_slots,
+                        "padded_slots": worker.stats_total_padded_slots,
+                        "prefill_ms": worker.stats_prefill_ms,
+                        "kv_clone_ms": worker.stats_kv_clone_ms,
+                        "decode_ms": worker.stats_decode_ms,
+                        "cloned_slots": worker.stats_cloned_slots,
+                        "rl_step_trace": list(worker.rl_step_trace),
+                        "buckets": list(worker.buckets),
+                    },
+                )
+            )
+        elif tag == "REQ":
+            worker.add_request(msg[1])
+        elif tag == "ROLLOUT_GROUP":
+            worker.add_rollout_group(msg[1])
+        elif tag == "REFIT_BENCH":
+            res_refit = worker.benchmark_inplace_weight_refit(verify_zero_recapture=bool(msg[1]))
+            out_queue.put(("REFIT_ACK", replica_id, res_refit))
+        return True
+
     try:
         while True:
             try:
                 if worker.has_pending_work():
                     while True:
                         msg = in_queue.get_nowait()
-                        if msg[0] == "SHUTDOWN":
-                            if worker.tp_follower_pipes:
-                                worker._broadcast_tp_cmd(("SHUTDOWN",))
+                        if not _handle_msg(msg):
                             return
-                        elif msg[0] == "RESET":
-                            worker.reset_state()
-                            worker.stats_decode_steps = 0
-                            worker.stats_overflow_steps = 0
-                            worker.stats_prefill_chunks = 0
-                            worker.stats_total_padded_slots = 0
-                            worker.stats_total_active_slots = 0
-                            out_queue.put(("RESET_ACK", replica_id, None))
-                        elif msg[0] == "STATS":
-                            out_queue.put(
-                                (
-                                    "STATS_ACK",
-                                    replica_id,
-                                    {
-                                        "decode_steps": worker.stats_decode_steps,
-                                        "overflow_steps": worker.stats_overflow_steps,
-                                        "prefill_chunks": worker.stats_prefill_chunks,
-                                        "active_slots": worker.stats_total_active_slots,
-                                        "padded_slots": worker.stats_total_padded_slots,
-                                        "buckets": list(worker.buckets),
-                                    },
-                                )
-                            )
-                        elif msg[0] == "REQ":
-                            worker.add_request(msg[1])
                 else:
                     msg = in_queue.get(timeout=0.05)
-                    if msg[0] == "SHUTDOWN":
-                        if worker.tp_follower_pipes:
-                            worker._broadcast_tp_cmd(("SHUTDOWN",))
+                    if not _handle_msg(msg):
                         return
-                    elif msg[0] == "RESET":
-                        worker.reset_state()
-                        worker.stats_decode_steps = 0
-                        worker.stats_overflow_steps = 0
-                        worker.stats_prefill_chunks = 0
-                        worker.stats_total_padded_slots = 0
-                        worker.stats_total_active_slots = 0
-                        out_queue.put(("RESET_ACK", replica_id, None))
-                    elif msg[0] == "STATS":
-                        out_queue.put(
-                            (
-                                "STATS_ACK",
-                                replica_id,
-                                {
-                                    "decode_steps": worker.stats_decode_steps,
-                                    "overflow_steps": worker.stats_overflow_steps,
-                                    "prefill_chunks": worker.stats_prefill_chunks,
-                                    "active_slots": worker.stats_total_active_slots,
-                                    "padded_slots": worker.stats_total_padded_slots,
-                                    "buckets": list(worker.buckets),
-                                },
-                            )
-                        )
-                    elif msg[0] == "REQ":
-                        worker.add_request(msg[1])
-                        while True:
-                            try:
-                                m2 = in_queue.get_nowait()
-                            except queue.Empty:
-                                break
-                            if m2[0] == "REQ":
-                                worker.add_request(m2[1])
-                            elif m2[0] == "SHUTDOWN":
-                                if worker.tp_follower_pipes:
-                                    worker._broadcast_tp_cmd(("SHUTDOWN",))
-                                return
+                    while True:
+                        try:
+                            m2 = in_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if not _handle_msg(m2):
+                            return
             except queue.Empty:
                 pass
 
@@ -278,6 +296,8 @@ class DP4Coordinator:
         use_aclgraph: bool = True,
         manifest_path: Optional[str] = None,
         verbose: bool = True,
+        sampling_mode: str = "greedy",
+        top_k_cand: int = 64,
     ) -> None:
         if device_groups is not None:
             self.device_groups = [list(g) for g in device_groups]
@@ -318,6 +338,8 @@ class DP4Coordinator:
             "use_aclgraph": use_aclgraph,
             "manifest_path": manifest_path,
             "verbose": verbose,
+            "sampling_mode": sampling_mode,
+            "top_k_cand": top_k_cand,
         }
 
         t0 = time.perf_counter()
@@ -432,10 +454,12 @@ class DP4Coordinator:
         total_decode_steps = 0
         total_overflow_steps = 0
         total_chunks = 0
+        per_replica: Dict[int, Dict[str, Any]] = {}
         while acks < self.num_replicas:
-            tag, _, payload = self._out_queue.get()
+            tag, r_id, payload = self._out_queue.get()
             if tag == "STATS_ACK":
                 acks += 1
+                per_replica[r_id] = payload
                 total_active += payload["active_slots"]
                 total_padded += payload["padded_slots"]
                 total_decode_steps += payload["decode_steps"]
@@ -449,7 +473,157 @@ class DP4Coordinator:
             "active_slots": total_active,
             "padded_slots": total_padded,
             "pad_waste_pct": pad_pct,
+            "per_replica": per_replica,
         }
+
+    def benchmark_inplace_weight_refit(self, verify_zero_recapture: bool = True) -> Dict[str, Any]:
+        """Measure parallel In-Place 48-Layer Weight Refit across all DP replicas (0 ACLGraph recaptures!)."""
+        for q in self._in_queues:
+            q.put(("REFIT_BENCH", verify_zero_recapture))
+        acks = 0
+        per_r: Dict[int, Dict[str, Any]] = {}
+        while acks < self.num_replicas:
+            tag, r_id, payload = self._out_queue.get()
+            if tag == "REFIT_ACK":
+                acks += 1
+                per_r[r_id] = payload
+        max_refit_ms = max(v["refit_ms"] for v in per_r.values())
+        avg_bw = statistics.fmean(v["effective_bw_gb_s"] for v in per_r.values())
+        all_verified = all(bool(v["zero_graph_recapture_verified"]) for v in per_r.values())
+        return {
+            "max_refit_ms": max_refit_ms,
+            "avg_bw_gb_s": avg_bw,
+            "total_weight_gb_per_rank": per_r[0]["total_weight_gb"],
+            "zero_graph_recapture_verified": all_verified,
+            "per_replica": per_r,
+        }
+
+    def run_rl_rollout_wave(
+        self,
+        prompt_ids_list: Sequence[List[int]],
+        group_size: int = 8,
+        max_new_tokens_per_traj: Optional[Sequence[int]] = None,
+        default_max_new_tokens: int = 1024,
+        temperature: float = 0.7,
+        top_p: float = 0.95,
+        top_k: int = 20,
+        ignore_eos: bool = False,
+        use_shared_prefix: bool = True,
+        base_seed: int = 202600,
+    ) -> tuple[RLRolloutWaveMetrics, List[RequestResult]]:
+        """Execute ONE synchronous GRPO/PPO RL Rollout Wave (M prompts x G trajectories) across all DP replicas.
+
+        Features:
+          - Shared-Prefix Prefill + O(1) KV Slot Cloning across each prompt's G trajectories (optional ablation toggle).
+          - Automatic 3-Tier Roofline MoE switching: CompactGroupedCube during bulk wave (B>4) ->
+            IndexedCubeGemv during long-tail straggler decay (B=1..4)!
+          - Returns exact critical-path phase breakdown (Prefill / KV Clone / Main Wave / Mid Decay / Straggler Tail).
+        """
+        self.reset_all()
+        num_prompts = len(prompt_ids_list)
+        total_trajs = num_prompts * group_size
+        if max_new_tokens_per_traj is not None:
+            assert len(max_new_tokens_per_traj) == total_trajs
+
+        t_start = time.perf_counter()
+        req_id = 0
+        for g_idx, p_ids in enumerate(prompt_ids_list):
+            target_r = g_idx % self.num_replicas
+            grp_reqs: List[EnterpriseRequest] = []
+            for k in range(group_size):
+                max_tok = (
+                    int(max_new_tokens_per_traj[req_id])
+                    if max_new_tokens_per_traj is not None
+                    else int(default_max_new_tokens)
+                )
+                grp_reqs.append(
+                    EnterpriseRequest(
+                        req_id=req_id,
+                        prompt_ids=list(p_ids),
+                        max_new_tokens=max_tok,
+                        ignore_eos=ignore_eos,
+                        submit_time=t_start,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        seed=base_seed + req_id * 131 + 17,
+                        group_id=g_idx,
+                    )
+                )
+                req_id += 1
+
+            if use_shared_prefix and group_size > 1:
+                self._in_queues[target_r].put(("ROLLOUT_GROUP", grp_reqs))
+            else:
+                for req in grp_reqs:
+                    self._in_queues[target_r].put(("REQ", req))
+
+        completed: List[RequestResult] = []
+        while len(completed) < total_trajs:
+            tag, _, payload = self._out_queue.get()
+            if tag == "RESULT":
+                completed.append(payload)
+
+        wave_time_s = time.perf_counter() - t_start
+        stats = self.collect_stats()
+        completed.sort(key=lambda r: r.req_id)
+
+        total_in = sum(r.prompt_len for r in completed)
+        total_out = sum(r.output_len for r in completed)
+        out_lens = [float(r.output_len) for r in completed]
+
+        # Find critical-path (slowest) replica for accurate wall-clock stage breakdown
+        per_r = stats["per_replica"]
+        crit_r = max(
+            per_r.values(),
+            key=lambda d: d.get("prefill_ms", 0.0) + d.get("kv_clone_ms", 0.0) + d.get("decode_ms", 0.0),
+        )
+        main_ms = mid_ms = tail_ms = 0.0
+        main_steps = mid_steps = tail_steps = 0
+        for act_cnt, _b_run, s_ms in crit_r.get("rl_step_trace", []):
+            if act_cnt > 8:
+                main_ms += s_ms
+                main_steps += 1
+            elif act_cnt >= 5:
+                mid_ms += s_ms
+                mid_steps += 1
+            else:
+                tail_ms += s_ms
+                tail_steps += 1
+
+        crit_total_ms = max(
+            crit_r.get("prefill_ms", 0.0) + crit_r.get("kv_clone_ms", 0.0) + main_ms + mid_ms + tail_ms,
+            1e-6,
+        )
+        total_cloned = sum(int(d.get("cloned_slots", 0)) for d in per_r.values())
+
+        metrics = RLRolloutWaveMetrics(
+            num_prompts=num_prompts,
+            group_size=group_size,
+            total_trajectories=total_trajs,
+            wave_time_s=wave_time_s,
+            total_input_tokens=total_in,
+            total_output_tokens=total_out,
+            effective_out_tok_s=total_out / max(wave_time_s, 1e-9),
+            total_tok_s=(total_in + total_out) / max(wave_time_s, 1e-9),
+            mean_out_len=statistics.fmean(out_lens) if out_lens else 0.0,
+            p50_out_len=_percentile(out_lens, 50.0),
+            p90_out_len=_percentile(out_lens, 90.0),
+            max_out_len=max(out_lens) if out_lens else 0.0,
+            pad_waste_pct=stats["pad_waste_pct"],
+            cloned_slots=total_cloned,
+            buckets=list(self.buckets),
+            prefill_ms=float(crit_r.get("prefill_ms", 0.0)),
+            kv_clone_ms=float(crit_r.get("kv_clone_ms", 0.0)),
+            main_wave_ms=main_ms,
+            main_wave_steps=main_steps,
+            mid_decay_ms=mid_ms,
+            mid_decay_steps=mid_steps,
+            straggler_tail_ms=tail_ms,
+            straggler_tail_steps=tail_steps,
+            straggler_share_pct=100.0 * tail_ms / crit_total_ms,
+        )
+        return metrics, completed
 
     def run_closed_loop_benchmark(
         self,
