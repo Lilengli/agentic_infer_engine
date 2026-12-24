@@ -51,10 +51,12 @@ class RLRolloutWaveMetrics:
     max_out_len: float
     pad_waste_pct: float
     cloned_slots: int
+    compacted_slots: int
     buckets: List[int]
     # Max-replica (critical-path) phase breakdown in ms
     prefill_ms: float
     kv_clone_ms: float
+    compact_ms: float
     main_wave_ms: float      # active_slots > 8  (Regime II CompactGroupedCube)
     main_wave_steps: int
     mid_decay_ms: float      # 5 <= active_slots <= 8 (Regime II CompactGroupedCube)
@@ -222,8 +224,10 @@ def _worker_process_main(
                         "padded_slots": worker.stats_total_padded_slots,
                         "prefill_ms": worker.stats_prefill_ms,
                         "kv_clone_ms": worker.stats_kv_clone_ms,
+                        "compact_ms": worker.stats_compact_ms,
                         "decode_ms": worker.stats_decode_ms,
                         "cloned_slots": worker.stats_cloned_slots,
+                        "compacted_slots": worker.stats_compacted_slots,
                         "rl_step_trace": list(worker.rl_step_trace),
                         "buckets": list(worker.buckets),
                     },
@@ -596,6 +600,7 @@ class DP4Coordinator:
             1e-6,
         )
         total_cloned = sum(int(d.get("cloned_slots", 0)) for d in per_r.values())
+        total_compacted = sum(int(d.get("compacted_slots", 0)) for d in per_r.values())
 
         metrics = RLRolloutWaveMetrics(
             num_prompts=num_prompts,
@@ -612,9 +617,11 @@ class DP4Coordinator:
             max_out_len=max(out_lens) if out_lens else 0.0,
             pad_waste_pct=stats["pad_waste_pct"],
             cloned_slots=total_cloned,
+            compacted_slots=total_compacted,
             buckets=list(self.buckets),
             prefill_ms=float(crit_r.get("prefill_ms", 0.0)),
             kv_clone_ms=float(crit_r.get("kv_clone_ms", 0.0)),
+            compact_ms=float(crit_r.get("compact_ms", 0.0)),
             main_wave_ms=main_ms,
             main_wave_steps=main_steps,
             mid_decay_ms=mid_ms,

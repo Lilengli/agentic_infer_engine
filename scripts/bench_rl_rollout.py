@@ -227,6 +227,19 @@ def _vllm_independent_worker_main(
         out_q.put(("ERROR", replica_id, f"{exc}\n{traceback.format_exc()}", 0.0, 0.0, []))
 
 
+def _format_math_prompt_ids(tokenizer, question: str, use_chat_template: bool = True, enable_thinking: bool = True) -> List[int]:
+    if use_chat_template and hasattr(tokenizer, "apply_chat_template"):
+        msgs = [{"role": "user", "content": question}]
+        try:
+            rendered = tokenizer.apply_chat_template(
+                msgs, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking
+            )
+        except TypeError:
+            rendered = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        return tokenizer.encode(rendered, add_special_tokens=False)
+    return tokenizer.encode(question)
+
+
 def _build_wave_inputs(
     workload: str,
     num_prompts: int,
@@ -238,11 +251,16 @@ def _build_wave_inputs(
     top_p: float,
     top_k: int,
     tokenizer,
+    use_chat_template: bool = True,
+    enable_thinking: bool = True,
     seed: int = 202604,
 ) -> Dict[str, Any]:
     if workload == "math":
         selected = [VERIFIABLE_MATH_PROBLEMS[i % len(VERIFIABLE_MATH_PROBLEMS)] for i in range(num_prompts)]
-        prompt_ids_list = [tokenizer.encode(q) for _, q, _ in selected]
+        prompt_ids_list = [
+            _format_math_prompt_ids(tokenizer, q, use_chat_template=use_chat_template, enable_thinking=enable_thinking)
+            for _, q, _ in selected
+        ]
         answers = [ans for _, _, ans in selected]
         max_toks_per_traj = [max_new_tokens] * (num_prompts * group_size)
         ignore_eos = False
@@ -313,6 +331,8 @@ def main() -> int:
     parser.add_argument("--top-p", type=float, default=0.95)
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument("--ablate-no-shared-prefix", action="store_true", help="Disable GRPO shared-prefix KV clone for ablation")
+    parser.add_argument("--raw-prompt", action="store_true", help="Disable Qwen3 chat template for math workload")
+    parser.add_argument("--no-thinking", action="store_true", help="Disable Qwen3 <think> mode in chat template (shorter math EOS)")
     parser.add_argument("--bench-refit", action="store_true", help="Benchmark 48-layer in-place weight refit (zero ACLGraph recapture)")
     parser.add_argument("--save-json", type=str, default="", help="Optional path to save rollout results & metrics")
     args = parser.parse_args()
@@ -345,6 +365,8 @@ def main() -> int:
             top_p=args.top_p,
             top_k=args.top_k,
             tokenizer=tokenizer,
+            use_chat_template=not args.raw_prompt,
+            enable_thinking=not args.no_thinking,
         )
         for m, g in (parse_wave_spec(s) for s in args.waves)
     ]
@@ -461,14 +483,16 @@ def main() -> int:
                 print(
                     f"  Response Len (M/P50/P90/Max): {m.mean_out_len:.0f} / {m.p50_out_len:.0f} / "
                     f"{m.p90_out_len:.0f} / {m.max_out_len:.0f} | PadWaste: {m.pad_waste_pct:.2f}% | "
-                    f"Cloned KV Slots: {m.cloned_slots}"
+                    f"Cloned: {m.cloned_slots} | Compacted: {m.compacted_slots} ({m.compact_ms:.1f} ms)"
                 )
                 print(
                     f"  Critical-Path Breakdown:\n"
-                    f"    - Shared Prefill + KV Clone : {m.prefill_ms:7.1f} ms + {m.kv_clone_ms:5.1f} ms\n"
+                    f"    - Shared Prefill + KV Clone : {m.prefill_ms:7.1f} ms + {m.kv_clone_ms:5.1f} ms "
+                    f"(Compact: {m.compact_ms:4.1f} ms)\n"
                     f"    - Main Wave  (B > 8,  Grp)  : {m.main_wave_ms:7.1f} ms ({m.main_wave_steps:4d} steps, "
                     f"{row['main_ms_per_step']:.2f} ms/step)\n"
-                    f"    - Mid Decay  (B=5..8, Grp)  : {m.mid_decay_ms:7.1f} ms ({m.mid_decay_steps:4d} steps)\n"
+                    f"    - Mid Decay  (B=5..8, Grp)  : {m.mid_decay_ms:7.1f} ms ({m.mid_decay_steps:4d} steps, "
+                    f"{m.mid_decay_ms / max(m.mid_decay_steps, 1):.2f} ms/step)\n"
                     f"    - Straggler  (B=1..4, GEMV) : {m.straggler_tail_ms:7.1f} ms ({m.straggler_tail_steps:4d} steps, "
                     f"{row['tail_ms_per_step']:.2f} ms/step, {m.straggler_share_pct:.1f}% of wave!)"
                 )

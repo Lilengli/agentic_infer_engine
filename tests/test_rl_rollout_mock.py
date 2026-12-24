@@ -269,9 +269,61 @@ def test_tp2_rl_rollout_shared_prefix_and_refit() -> None:
     )
 
 
+def test_kv_slot_compaction_exact_parity() -> None:
+    """Put the single long straggler at highest slot 7; verify O(1) compaction drops bucket 8->1 with 0 diff!"""
+    model, cfg = _make_tiny_bf16_model(max_seq_len=64)
+    prompt = [4, 15, 26, 37, 48, 59]
+    # Slots 0..6 finish at len 3..4; slot 7 is the long straggler running to len 14!
+    lens = [3, 3, 3, 4, 4, 4, 4, 14]
+    seeds = [800 + i for i in range(8)]
+
+    w_cmp = EnterpriseReplicaWorker(
+        model, cfg, max_slots=8, max_graph_batch=8, max_seq_len=64, chunk_size=16,
+        prefill_token_budget=64, buckets=[1, 2, 4, 8], use_aclgraph=False,
+        sampling_mode="rl_sample", top_k_cand=32,
+    )
+    w_cmp.add_rollout_group([
+        EnterpriseRequest(
+            req_id=i, prompt_ids=list(prompt), max_new_tokens=lens[i],
+            ignore_eos=True, temperature=0.8, top_p=0.95, top_k=16, seed=seeds[i], group_id=0,
+        )
+        for i in range(8)
+    ])
+    res_cmp = {r.req_id: r for r in w_cmp.run_until_complete()}
+
+    # Verify compaction actually fired AND dropped execution bucket to B_run = 1 during straggler tail!
+    assert w_cmp.stats_compacted_slots >= 1, f"Expected compaction to trigger, got {w_cmp.stats_compacted_slots}"
+    tail_b_runs = [b_run for act, b_run, _ in w_cmp.rl_step_trace if act == 1]
+    assert tail_b_runs and all(b == 1 for b in tail_b_runs), f"Expected B_run=1 during straggler tail, got {tail_b_runs}"
+
+    # Verify 100% token & logprob parity of the relocated straggler against a standalone B=1 run!
+    w_ref = EnterpriseReplicaWorker(
+        model, cfg, max_slots=2, max_graph_batch=2, max_seq_len=64, chunk_size=16,
+        prefill_token_budget=64, buckets=[1, 2], use_aclgraph=False,
+        sampling_mode="rl_sample", top_k_cand=32,
+    )
+    w_ref.add_request(
+        EnterpriseRequest(
+            req_id=7, prompt_ids=list(prompt), max_new_tokens=14,
+            ignore_eos=True, temperature=0.8, top_p=0.95, top_k=16, seed=seeds[7], group_id=0,
+        )
+    )
+    ref7 = w_ref.run_until_complete()[0]
+    assert res_cmp[7].generated_ids == ref7.generated_ids, (
+        f"Compacted straggler mismatch: {res_cmp[7].generated_ids} vs {ref7.generated_ids}"
+    )
+    lp_err = max(abs(a - b) for a, b in zip(res_cmp[7].token_logprobs, ref7.token_logprobs))
+    assert lp_err < 1e-4, f"Compacted straggler logprob mismatch: {lp_err}"
+    print(
+        f"[PASS] test_kv_slot_compaction_exact_parity: relocated slot 7->0 ({w_cmp.stats_compacted_slots} moves), "
+        f"dropped B_run 8->1 cleanly with 100% token+logprob parity (lp_err={lp_err:.2e})!"
+    )
+
+
 if __name__ == "__main__":
     test_rl_decay_bucket_planner()
     test_exact_full_vocab_logprob_parity()
     test_shared_prefix_kv_clone_exact_parity()
     test_tp2_rl_rollout_shared_prefix_and_refit()
+    test_kv_slot_compaction_exact_parity()
     print("\nALL RL ROLLOUT CPU TESTS PASSED!")

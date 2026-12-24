@@ -99,6 +99,20 @@ class ContinuousKVSlotPool:
             self.v_cache[:, dst, :, :seq_len, :].copy_(src_v)
             self.seq_lens[dst] = seq_len
 
+    def move_slot(self, src_slot: int, dst_slot: int, seq_len: int) -> None:
+        """O(1) KV Slot Compaction: relocate an active straggler slot from high index to low free slot."""
+        if src_slot == dst_slot:
+            return
+        if seq_len > self.max_seq_len:
+            raise ValueError(f"Move seq_len={seq_len} exceeds max_seq_len={self.max_seq_len}")
+        if seq_len > 0:
+            self.k_cache[:, dst_slot, :, :seq_len, :].copy_(self.k_cache[:, src_slot, :, :seq_len, :])
+            self.v_cache[:, dst_slot, :, :seq_len, :].copy_(self.v_cache[:, src_slot, :, :seq_len, :])
+        self.occupied[dst_slot] = True
+        self.seq_lens[dst_slot] = seq_len
+        self.occupied[src_slot] = False
+        self.seq_lens[src_slot] = 0
+
     def write_chunk_prefill(
         self,
         layer_idx: int,

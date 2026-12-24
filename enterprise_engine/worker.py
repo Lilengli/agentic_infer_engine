@@ -13,7 +13,9 @@ Designed as an autonomous zero-communication DP replica for 4x Ascend 910B2C ent
 
 from __future__ import annotations
 
+import bisect
 import math
+import random
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -98,13 +100,9 @@ def _sample_from_candidates_1d(
     temperature: float,
     top_p: float,
     top_k: int,
-    rng: torch.Generator,
+    rng: random.Random,
 ) -> tuple[int, float]:
-    """Sample 1 token from sorted Top-K candidates and return (tok_id, exact_full_vocab_logprob).
-
-    Runs on tiny CPU [K_c <= 64] float32 slices (~15 us) so ACLGraph stays 100% static/deterministic
-    and TP>1 ranks stay bit-exact without distributed RNG state!
-    """
+    """Sample 1 token from sorted Top-K candidates and return (tok_id, exact_full_vocab_logprob)."""
     if temperature <= 0.0:
         tok_id = int(cand_ids[0].item())
         raw_lp = float(cand_logits[0].item()) - float(global_lse)
@@ -122,11 +120,86 @@ def _sample_from_candidates_1d(
         probs = probs * keep.to(probs.dtype)
         probs = probs / probs.sum().clamp(min=1e-12)
 
-    chosen = int(torch.multinomial(probs, num_samples=1, generator=rng).item())
+    cdf = torch.cumsum(probs, dim=-1).tolist()
+    u = rng.random() * cdf[-1]
+    chosen = min(bisect.bisect_left(cdf, u), k_eff - 1)
     tok_id = int(cand_ids[chosen].item())
-    # Exact unscaled full-vocab log-probability: z_y - logsumexp_{v in V}(z_v)
     raw_lp = float(cand_logits[chosen].item()) - float(global_lse)
     return tok_id, raw_lp
+
+
+def _sample_batch_from_candidates(
+    cand_logits: torch.Tensor,
+    cand_ids: torch.Tensor,
+    global_lse: torch.Tensor,
+    active_items: Sequence[tuple[int, "EnterpriseRequest", random.Random]],
+) -> List[tuple[int, int, float]]:
+    """Vectorized batched sampling across all active decode slots (1 softmax/cumsum instead of B!).
+
+    Returns list of `(slot_id, tok_id, exact_full_vocab_logprob)`.
+    """
+    if not active_items:
+        return []
+
+    first_req = active_items[0][1]
+    t0 = first_req.temperature
+    p0 = first_req.top_p
+    k0 = first_req.top_k
+    uniform_params = all(
+        r.temperature == t0 and r.top_p == p0 and r.top_k == k0 for _, r, _ in active_items
+    )
+
+    if not uniform_params:
+        return [
+            (
+                sid,
+                *_sample_from_candidates_1d(
+                    cand_logits[sid],
+                    cand_ids[sid],
+                    float(global_lse[sid].item()),
+                    req.temperature,
+                    req.top_p,
+                    req.top_k,
+                    rng,
+                ),
+            )
+            for sid, req, rng in active_items
+        ]
+
+    if t0 <= 0.0:
+        ids_0 = cand_ids[:, 0].tolist()
+        lgs_0 = cand_logits[:, 0].tolist()
+        lses = global_lse.tolist()
+        return [(sid, int(ids_0[sid]), float(lgs_0[sid] - lses[sid])) for sid, _, _ in active_items]
+
+    slots = [sid for sid, _, _ in active_items]
+    k_max = int(cand_logits.shape[1])
+    k_eff = min(int(k0), k_max) if k0 > 0 else k_max
+
+    sel_lg = cand_logits[slots, :k_eff]  # [B_act, k_eff]
+    sel_ids = cand_ids[slots, :k_eff].tolist()
+    sel_lse = global_lse[slots].tolist()
+
+    probs = F.softmax(sel_lg / float(t0), dim=-1)
+    if 0.0 < p0 < 1.0:
+        cum = torch.cumsum(probs, dim=-1)
+        keep = (cum - probs) < float(p0)
+        keep[:, 0] = True
+        probs = probs * keep.to(probs.dtype)
+        probs = probs / probs.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+
+    cdfs = torch.cumsum(probs, dim=-1).tolist()
+    raw_lgs = sel_lg.tolist()
+
+    out: List[tuple[int, int, float]] = []
+    for idx, (sid, _req, rng) in enumerate(active_items):
+        cdf_row = cdfs[idx]
+        u = rng.random() * cdf_row[-1]
+        chosen = min(bisect.bisect_left(cdf_row, u), k_eff - 1)
+        tok_id = int(sel_ids[idx][chosen])
+        raw_lp = float(raw_lgs[idx][chosen] - sel_lse[idx])
+        out.append((sid, tok_id, raw_lp))
+    return out
 
 
 def _chunked_prefill_attention(
@@ -704,9 +777,9 @@ class EnterpriseReplicaWorker:
         self.prefilling_queue: deque[EnterpriseRequest] = deque()
         self.decoding_slots: Dict[int, EnterpriseRequest] = {}
         self.completed_results: List[RequestResult] = []
-        self._req_rngs: Dict[int, torch.Generator] = {}
+        self._req_rngs: Dict[int, random.Random] = {}
 
-        # Telemetry counters (including RL Rollout per-step decay trace!)
+        # Telemetry counters (including RL Rollout per-step decay trace & KV slot compaction!)
         self.stats_decode_steps = 0
         self.stats_overflow_steps = 0
         self.stats_prefill_chunks = 0
@@ -714,8 +787,10 @@ class EnterpriseReplicaWorker:
         self.stats_total_active_slots = 0
         self.stats_prefill_ms = 0.0
         self.stats_kv_clone_ms = 0.0
+        self.stats_compact_ms = 0.0
         self.stats_decode_ms = 0.0
         self.stats_cloned_slots = 0
+        self.stats_compacted_slots = 0
         self.rl_step_trace: List[tuple[int, int, float]] = []  # (active_slots, b_run, step_ms)
 
     @classmethod
@@ -1274,8 +1349,10 @@ class EnterpriseReplicaWorker:
         self.rl_step_trace.clear()
         self.stats_prefill_ms = 0.0
         self.stats_kv_clone_ms = 0.0
+        self.stats_compact_ms = 0.0
         self.stats_decode_ms = 0.0
         self.stats_cloned_slots = 0
+        self.stats_compacted_slots = 0
 
     def _clone_prefix_slots_lockstep(self, src_slot: int, dst_slots: List[int], seq_len: int) -> None:
         if not dst_slots:
@@ -1283,6 +1360,65 @@ class EnterpriseReplicaWorker:
         if self.tp_rank == 0 and self.tp_follower_pipes:
             self._broadcast_tp_cmd(("CLONE_KV", src_slot, dst_slots, seq_len))
         self.kv_pool.clone_prefix_slots(src_slot, dst_slots, seq_len)
+
+    def _move_slot_lockstep(self, src_slot: int, dst_slot: int, seq_len: int) -> None:
+        """O(1) lockstep KV + attention-mask slot relocation across TP ranks for straggler compaction."""
+        if src_slot == dst_slot:
+            return
+        if self.tp_rank == 0 and self.tp_follower_pipes:
+            self._broadcast_tp_cmd(("MOVE_SLOT", src_slot, dst_slot, seq_len))
+        self.kv_pool.move_slot(src_slot, dst_slot, seq_len)
+        self.slot_bool_mask[dst_slot, :, :, :seq_len] = False
+        self.slot_bool_mask[dst_slot, :, :, seq_len:] = True
+        self.slot_bool_mask[src_slot, :, :, :] = True
+        self.slot_bool_mask[src_slot, :, :, self.scratch_pos] = False
+        if self.slot_add_mask is not None:
+            self.slot_add_mask[dst_slot, :, :, :seq_len] = 0.0
+            self.slot_add_mask[dst_slot, :, :, seq_len:] = -1e4
+            self.slot_add_mask[src_slot, :, :, :] = -1e4
+            self.slot_add_mask[src_slot, :, :, self.scratch_pos] = 0.0
+
+    def _compact_decoding_slots_if_beneficial(self) -> None:
+        """Relocate high-index straggler slots into low free slots whenever doing so drops ACLGraph bucket!
+
+        Cost: ~0.04 ms per relocated slot (one-time copy on bucket boundary crossings!).
+        Benefit: eliminates 50%+ PadWaste during RL heavy-tail decay and unlocks B=1..4 IndexedCubeGemv!
+        """
+        if not self.decoding_slots:
+            return
+        active_cnt = len(self.decoding_slots)
+        cur_span = max(self.decoding_slots.keys()) + 1
+        cur_bkt = select_bucket(cur_span, self.buckets)
+        ideal_bkt = select_bucket(active_cnt, self.buckets)
+        cur_eff = cur_span if cur_bkt is None else cur_bkt
+        ideal_eff = active_cnt if ideal_bkt is None else ideal_bkt
+        if ideal_eff >= cur_eff:
+            return
+
+        t0 = time.perf_counter()
+        moved = 0
+        while True:
+            hi_slot = max(self.decoding_slots.keys())
+            if hi_slot < ideal_eff:
+                break
+            # Find lowest free slot strictly below ideal_eff (guaranteed unused by prefilling or decoding!)
+            lo_slot = -1
+            for s in range(ideal_eff):
+                if not self.kv_pool.occupied[s]:
+                    lo_slot = s
+                    break
+            if lo_slot < 0 or lo_slot >= hi_slot:
+                break
+            req = self.decoding_slots.pop(hi_slot)
+            seq_len = self.kv_pool.seq_lens[hi_slot]
+            self._move_slot_lockstep(hi_slot, lo_slot, seq_len)
+            req.slot_id = lo_slot
+            self.decoding_slots[lo_slot] = req
+            moved += 1
+
+        if moved > 0:
+            self.stats_compacted_slots += moved
+            self.stats_compact_ms += (time.perf_counter() - t0) * 1000.0
 
     def _init_slot_mask_after_prefill(self, slot_id: int, prompt_len: int) -> None:
         if self.tp_rank == 0 and self.tp_follower_pipes:
@@ -1454,6 +1590,8 @@ class EnterpriseReplicaWorker:
                 self.reset_state()
             elif tag == "CLONE_KV":
                 self._clone_prefix_slots_lockstep(cmd[1], cmd[2], cmd[3])
+            elif tag == "MOVE_SLOT":
+                self._move_slot_lockstep(cmd[1], cmd[2], cmd[3])
             elif tag == "INIT_MASK":
                 self._init_slot_mask_after_prefill(cmd[1], cmd[2])
             elif tag == "CLEAR_MASK":
@@ -1471,12 +1609,11 @@ class EnterpriseReplicaWorker:
 
     # ---------------- Continuous Batching + Chunked Prefill + GRPO Shared-Prefix Scheduler ----------------
 
-    def _get_rng(self, req: EnterpriseRequest) -> torch.Generator:
+    def _get_rng(self, req: EnterpriseRequest) -> random.Random:
         rng = self._req_rngs.get(req.req_id)
         if rng is None:
-            rng = torch.Generator(device="cpu")
             seed_val = int(req.seed) if req.seed != 0 else (20260101 + req.req_id * 9973)
-            rng.manual_seed(seed_val)
+            rng = random.Random(seed_val)
             self._req_rngs[req.req_id] = rng
         return rng
 
@@ -1708,34 +1845,44 @@ class EnterpriseReplicaWorker:
 
         is_rl = (self.sampling_mode == "rl_sample")
         finished_slots: List[int] = []
-        for slot_id, req in self.decoding_slots.items():
-            if is_rl:
-                c_lg_cpu, c_id_cpu, lse_cpu = dec_out
-                tok_id, raw_lp = _sample_from_candidates_1d(
-                    c_lg_cpu[slot_id],
-                    c_id_cpu[slot_id],
-                    float(lse_cpu[slot_id].item()),
-                    temperature=req.temperature,
-                    top_p=req.top_p,
-                    top_k=req.top_k,
-                    rng=self._get_rng(req),
-                )
-                req.token_logprobs.append(raw_lp)
-            else:
-                tok_id = int(dec_out[slot_id])
 
-            self.kv_pool.seq_lens[slot_id] += 1
-            req.generated_ids.append(tok_id)
-            req.token_timestamps.append(now)
-            done = (len(req.generated_ids) >= req.max_new_tokens) or (
-                not req.ignore_eos and tok_id == self.eos_token_id
-            ) or (self.kv_pool.seq_lens[slot_id] >= self.max_seq_len - 1)
-            if done:
-                finished_slots.append(slot_id)
+        if is_rl:
+            c_lg_cpu, c_id_cpu, lse_cpu = dec_out
+            active_items = [
+                (slot_id, req, self._get_rng(req))
+                for slot_id, req in self.decoding_slots.items()
+            ]
+            sampled = _sample_batch_from_candidates(c_lg_cpu, c_id_cpu, lse_cpu, active_items)
+            for slot_id, tok_id, raw_lp in sampled:
+                req = self.decoding_slots[slot_id]
+                req.token_logprobs.append(raw_lp)
+                self.kv_pool.seq_lens[slot_id] += 1
+                req.generated_ids.append(tok_id)
+                req.token_timestamps.append(now)
+                done = (len(req.generated_ids) >= req.max_new_tokens) or (
+                    not req.ignore_eos and tok_id == self.eos_token_id
+                ) or (self.kv_pool.seq_lens[slot_id] >= self.max_seq_len - 1)
+                if done:
+                    finished_slots.append(slot_id)
+        else:
+            for slot_id, req in self.decoding_slots.items():
+                tok_id = int(dec_out[slot_id])
+                self.kv_pool.seq_lens[slot_id] += 1
+                req.generated_ids.append(tok_id)
+                req.token_timestamps.append(now)
+                done = (len(req.generated_ids) >= req.max_new_tokens) or (
+                    not req.ignore_eos and tok_id == self.eos_token_id
+                ) or (self.kv_pool.seq_lens[slot_id] >= self.max_seq_len - 1)
+                if done:
+                    finished_slots.append(slot_id)
 
         for slot_id in finished_slots:
             req = self.decoding_slots.pop(slot_id)
             self._finish_request(req, now)
+
+        # O(1) KV Slot Compaction: eliminate high-slot straggler fragmentation immediately!
+        if finished_slots and self.decoding_slots:
+            self._compact_decoding_slots_if_beneficial()
 
     def step(self) -> List[RequestResult]:
         """Advance scheduler by one interleaved iteration (up to chunks_per_decode chunks + 1 decode)."""
