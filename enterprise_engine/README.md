@@ -2,9 +2,10 @@
 
 Standalone multi-concurrency serving engine for **Regime II (Enterprise Private Deployment, `Conc = 16 ~ 65+`)** on **4× Ascend 910B2C** for **`Qwen3-30B-A3B`**, supporting both `1+3` asymmetric nodes (`DP=4 × TP=1` W8A8) and `2+2` dual-HCCS nodes (`DP=2 × TP=2` pure-HCCS Lossless BF16) without modifying the archived Scenario-1 engine in `musmith_npu/`.
 
-> 📊 **Verified Hardware Results**: See [../BENCHMARK_REGIME2.md](../BENCHMARK_REGIME2.md)
+> 📊 **Verified Hardware Results**: See [../BENCHMARK_REGIME2.md](../BENCHMARK_REGIME2.md) & [../BENCHMARK_RL_ROLLOUT.md](../BENCHMARK_RL_ROLLOUT.md)
 > - **`DP=4 × TP=1` W8A8**: **`2,215.95 tok/s` @ `conc=65`**, 8-point geomean **`1.84×` tok/s / `1.94×` TPOT** across `conc = 16, 19, 27, 32, 38, 53, 64, 65` vs 4-card `vllm-ascend DP=4` (`2.13×` vs `vllm-TP4` @ `65`).
-> - **`DP=2 × TP=2` Lossless BF16**: **`1,973.40 tok/s` @ `conc=65`**, 4-point geomean **`1.65×` tok/s, `1.66×` TPOT & `1.79×` TTFT** vs Full-Opt `vllm-ascend DP=2×TP=2×EP=4` BF16 (`100%` Top-1 across all 57/57 sequences verified over 48 layers).
+> - **`DP=2 × TP=2` Lossless BF16 (Serving)**: **`1,973.40 tok/s` @ `conc=65`**, 4-point geomean **`1.65×` tok/s, `1.66×` TPOT & `1.79×` TTFT** vs Full-Opt `vllm-ascend` (`100%` Decode Top-1 over 48 layers & `10/10` cross-framework parity vs `vllm-ascend`).
+> - **`DP=2 × TP=2` Lossless BF16 (RL Rollout GRPO/PPO)**: Beats **`2× Independent vLLM.LLM(tp=2)`** (zero `--dp`, zero RoCE, zero HTTP, Prefix Caching ON, identical 7 buckets) by **`1.17×` (`8×8`)**, **`1.86×` (`16×8`: `2,134 vs 1,150 tok/s`)**, and **`1.10×` (`math` real EOS, `Pass@1 = 87.5%`, `Pass@8 = 100%`)**, with **`49.57 ms`** 48-layer In-Place Weight Refit (`0` ACLGraph recaptures).
 
 ## Architecture Highlights
 

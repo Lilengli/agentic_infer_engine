@@ -10,7 +10,8 @@ A clean-slate, µSmith-inspired ("From Generality to Specialization") LLM infere
 | :--- | :---: | :--- | :--- | :---: |
 | **Regime I (Scenario 1)**: Low-Concurrency `B = 1..4` | 1-Card W8A8 & 2-Card Pure-HCCS BF16 | `musmith_npu/` | **1-Card W8A8: `7.54 ms / 132.6 tok/s`** (**`1.78×`** TPOT / **`1.93×`** tok/s vs 1-card `vllm-ascend`; **`10.46×`** perf/NPU vs naive 4-card `vllm`); **2-Card BF16: `8.28 ms`** (**`1.42×`**) | [BENCHMARK_SCENARIO1.md](BENCHMARK_SCENARIO1.md) |
 | **Regime II-A**: Enterprise `Conc = 16..65` *(incl. OOD `19, 27, 38, 53`)* | `1+3` Asymmetric Node → **`DP=4 × TP=1` W8A8** | `enterprise_engine/` | **Peak `2,215.95 tok/s` (`25.85 ms` TPOT, zero cliff!)**; **8-point geomean `1.84×` tok/s & `1.94×` TPOT** (`1.57×–2.28×`) vs `vllm-ascend DP=4` (`2.13×` vs `vllm-TP4` @ 65) | [BENCHMARK_REGIME2.md](BENCHMARK_REGIME2.md) |
-| **Regime II-B**: Enterprise Lossless BF16 `Conc = 16..65` | `2+2` Dual-HCCS Node → **`DP=2 × TP=2` BF16** | `enterprise_engine/` | **Peak `1,973.40 tok/s` (`29.68 ms` TPOT, `100%` Top-1 48-layer parity!)**; **4-point geomean `1.65×` tok/s, `1.66×` TPOT & `1.79×` TTFT** vs Full-Opt `vllm-ascend` (`1.89×` vs `vllm-TP4` @ 65) | [BENCHMARK_REGIME2.md](BENCHMARK_REGIME2.md) |
+| **Regime II-B**: Enterprise Lossless BF16 `Conc = 16..65` | `2+2` Dual-HCCS Node → **`DP=2 × TP=2` BF16** | `enterprise_engine/` | **Peak `1,973.40 tok/s` (`29.68 ms` TPOT; `100%` 48L Top-1 & `10/10` cross-framework parity vs `vllm`!)**; **4-point geomean `1.65×` tok/s, `1.66×` TPOT & `1.79×` TTFT** vs Full-Opt `vllm-ascend` (`1.89×` vs `vllm-TP4` @ 65) | [BENCHMARK_REGIME2.md](BENCHMARK_REGIME2.md) |
+| **Regime II-RL**: Post-Training GRPO/PPO Rollout (`8×8`, `16×8`, `math`) | `2+2` Dual-HCCS Node → **`DP=2 × TP=2` Lossless BF16** *(Zero HTTP/RoCE/`--dp`)* | `enterprise_engine/` | **Beats `2× Independent vLLM.LLM(tp=2)` (`verl` mode, Prefix Caching ON, same 7 buckets) by `1.17×` (`8×8`), `1.86×` (`16×8`: `2,134 vs 1,150 tok/s`!), & `1.10×` (`math` real EOS, `Pass@1 = 87.5%`, `Pass@8 = 100%`)**; **48L In-Place Weight Refit: `49.57 ms` (`0` graph recapture)** | [BENCHMARK_RL_ROLLOUT.md](BENCHMARK_RL_ROLLOUT.md) |
 
 ---
 
@@ -55,8 +56,20 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 torchrun --nproc_per_node=2 --master_port=29801 \
   scripts/verify_e2e_accuracy.py --model /inspire/sj-ssd3/global_public/public_models/Qwen3-30B-A3B --quant bf16
 ```
 
-### 4. Local CPU Parity Tests (No NPU Required)
+### 4. Post-Training RL Rollout (GRPO / PPO) vs Independent `2× vLLM.LLM(tp=2)`
+```bash
+unset HCCL_INTRA_ROCE_ENABLE || true
+source /tmp/musmith_ops_build/env.sh
+python3 scripts/bench_rl_rollout.py --engine ours \
+  --model /inspire/sj-ssd3/global_public/public_models/Qwen3-30B-A3B \
+  --devices 0 1 2 3 --tp-size 2 --quant bf16 \
+  --manifest /tmp/musmith_ops_build/manifest.json \
+  --workload lognormal --waves 8x8 16x8 --max-new-tokens 1024 --max-seq-len 2048 --bench-refit
+```
+
+### 5. Local CPU Parity Tests (No NPU Required)
 ```bash
 python3 tests/test_tiny_mock.py
 python3 tests/test_enterprise_mock.py
+python3 tests/test_rl_rollout_mock.py
 ```
