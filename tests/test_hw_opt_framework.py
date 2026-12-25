@@ -29,8 +29,18 @@ from hw_opt_framework.l4_bucketing import (
     build_scenario_distribution,
     run_l4_planning,
 )
+from hw_opt_framework.kv_cache_planner import (
+    KVCacheWorkloadConfig,
+    evaluate_kv_cache_and_radix_tree,
+)
 from hw_opt_framework.schemas import HardwareSpec, PrecisionSpec, save_json
 from hw_opt_framework.spec_decode import SpecDecodeConfig, evaluate_speculative_decoding
+from hw_opt_framework.technique_registry import (
+    DEFAULT_REGISTRY,
+    TechniqueCard,
+    TechniqueRegistry,
+    run_technique_matrix_planning,
+)
 
 
 class TestL0Modeler(unittest.TestCase):
@@ -401,6 +411,131 @@ class TestSpeculativeDecodingSwitch(unittest.TestCase):
             self.assertTrue(b1["spec_decode_active"])
             self.assertIn("MultiQuery_Verify_Attn", b1["bound_attn_variant"])
             self.assertGreater(b1["effective_tokens_per_step"], 1)
+
+
+class TestKVCacheAndTechniqueRegistry(unittest.TestCase):
+    def test_exact_architecture_invariant_blocks_architecture_mutation(self):
+        reg = TechniqueRegistry()
+        with self.assertRaises(ValueError):
+            reg.register(
+                TechniqueCard(
+                    tech_id="sparse_attention_approx",
+                    name="Approximate Sparse Attention",
+                    axis="Q_kv",
+                    semantics="exact_lossless",
+                    modifies_model_architecture=True,
+                )
+            )
+
+    def test_paged_attention_contiguous_vs_radix_and_thrashing_guard(self):
+        hw = HardwareSpec()
+        model = MODEL_PRESETS["qwen3-30b-a3b"]
+        topo = parse_npu_smi_topo(TOPO_PRESET_TEXTS["910b2c_4card_2x2"])
+        prec = PRECISION_PRESETS["w8a8"]
+        plan = plan_parallelism_s1(hw, topo, model, prec, target_batch_local=2)
+
+        # Case 1: Low-batch fixed-length, no prefix sharing -> Contiguous KV wins
+        ev_contig = evaluate_kv_cache_and_radix_tree(
+            hw, model, prec, plan, batch_local=2,
+            cfg=KVCacheWorkloadConfig(mean_seq_len=1024, max_seq_len=1024, prefix_hit_ratio=0.0),
+        )
+        self.assertFalse(ev_contig["use_paged_attention"])
+        self.assertEqual(ev_contig["prefix_reuse_mode"], "off")
+
+        # Case 2: High cross-request prefix hit (65%) -> Radix Tree + PagedAttention (910B2C block_size>=64)
+        ev_radix = evaluate_kv_cache_and_radix_tree(
+            hw, model, prec, plan, batch_local=16,
+            cfg=KVCacheWorkloadConfig(mean_seq_len=2048, max_seq_len=4096, prefix_hit_ratio=0.65),
+        )
+        self.assertTrue(ev_radix["use_paged_attention"])
+        self.assertIn(ev_radix["optimal_block_size"], (64, 128))
+        self.assertEqual(ev_radix["prefix_reuse_mode"], "radix_tree")
+        self.assertGreater(ev_radix["predicted_prefill_ttft_speedup"], 2.0)
+        self.assertIn("L5_dp_routing", ev_radix["cascade_reoptimization"])
+
+        # Case 3: Huge prefix working set exceeding 60% KV HBM -> Thrashing Guard disables Radix Tree
+        ev_thrash = evaluate_kv_cache_and_radix_tree(
+            hw, model, prec, plan, batch_local=16,
+            cfg=KVCacheWorkloadConfig(
+                mean_seq_len=2048,
+                max_seq_len=4096,
+                prefix_hit_ratio=0.65,
+                prefix_working_set_tokens=500_000,
+            ),
+        )
+        self.assertFalse(ev_thrash["fits_no_thrash"])
+        self.assertEqual(ev_thrash["prefix_reuse_mode"], "off")
+        self.assertIn("Thrashing", ev_thrash["prefix_reason"])
+
+    def test_full_25_technique_matrix_across_scenarios_and_plugin_extensibility(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Scenario A: Enterprise multi-turn high prefix hit -> RadixTree + Paged + RadixAware DP Routing
+            d_ent = Path(tmp) / "ent"
+            run_l0_probe(d_ent, model_preset="qwen3-30b-a3b", topo_preset="910b2c_4card_2x2")
+            run_s1_s2_planning(d_ent, precision_name="w8a8", batch_local=16, seq_len=2048, max_seq_len=4096)
+            tm_ent = run_technique_matrix_planning(
+                d_ent,
+                scenario="enterprise",
+                kv_cfg=KVCacheWorkloadConfig(mean_seq_len=2048, max_seq_len=4096, prefix_hit_ratio=0.65),
+            )
+            self.assertEqual(tm_ent["total_registered_techniques"], 25)
+            self.assertEqual(len(tm_ent["unresolved_violations"]), 0)
+            self.assertIn("prefill_radix_tree", tm_ent["adopted_ids"])
+            self.assertIn("paged_attention", tm_ent["adopted_ids"])
+            self.assertIn("radix_aware_dp_routing", tm_ent["adopted_ids"])
+            self.assertNotIn("contiguous_kv_layout", tm_ent["adopted_ids"])
+            self.assertNotIn("shared_prefix_kv_clone", tm_ent["adopted_ids"])
+            self.assertTrue(validate_gate(d_ent, "G1").passed)
+
+            # Scenario B: RL Rollout -> static shared_prefix_kv_clone + in_place_weight_refit + lossless_only blocks quant
+            d_rl = Path(tmp) / "rl"
+            run_l0_probe(d_rl, model_preset="qwen3-30b-a3b", topo_preset="910b2c_4card_2x2")
+            run_s1_s2_planning(d_rl, precision_name="bf16", batch_local=16, seq_len=1024, max_seq_len=2048)
+            tm_rl = run_technique_matrix_planning(
+                d_rl,
+                scenario="rl_rollout",
+                lossless_only=True,
+            )
+            self.assertIn("shared_prefix_kv_clone", tm_rl["adopted_ids"])
+            self.assertIn("in_place_weight_refit", tm_rl["adopted_ids"])
+            self.assertIn("standard_weight_act_quant", tm_rl["blocked_ids"])
+            self.assertTrue(validate_gate(d_rl, "G1").passed)
+
+            # Scenario C: 8-card Ultra-Long Context -> CP + PD Disaggregation + KV-C8 + KV Offload
+            d_lc = Path(tmp) / "lc"
+            run_l0_probe(
+                d_lc, model_preset="qwen3-30b-a3b", topo_preset="910b2c_8card_full", target_max_seq_len=32768
+            )
+            run_s1_s2_planning(d_lc, precision_name="w8a8_kvc8", batch_local=8, seq_len=16384, max_seq_len=32768)
+            tm_lc = run_technique_matrix_planning(
+                d_lc,
+                scenario="long_context",
+                kv_cfg=KVCacheWorkloadConfig(mean_seq_len=16384, max_seq_len=32768, prefix_hit_ratio=0.30),
+            )
+            self.assertIn("context_parallelism_ring_ulysses", tm_lc["adopted_ids"])
+            self.assertIn("pd_disaggregation", tm_lc["adopted_ids"])
+            self.assertIn("kv_cache_quant_c8", tm_lc["adopted_ids"])
+            self.assertIn("kv_offload_swap", tm_lc["adopted_ids"])
+            self.assertTrue(validate_gate(d_lc, "G1").passed)
+
+            # Extensibility: Plug in a newly verified exact system technique without touching core solver
+            custom_reg = TechniqueRegistry()
+            for c in DEFAULT_REGISTRY.all_cards():
+                custom_reg.register(c)
+            custom_reg.register(
+                TechniqueCard(
+                    tech_id="verified_zero_copy_shm_ipc",
+                    name="Verified Zero-Copy Shared-Memory IPC",
+                    axis="Util_dispatch",
+                    semantics="exact_lossless",
+                    modifies_model_architecture=False,
+                    cascade_layers=["L5"],
+                    evaluator=lambda _ctx: ("ADOPTED", "Cuts IPC serialization 5x", "Verified plug-in.", ["Enable SHM ring."]),
+                )
+            )
+            tm_ext = run_technique_matrix_planning(d_ent, scenario="enterprise", registry=custom_reg)
+            self.assertEqual(tm_ext["total_registered_techniques"], 26)
+            self.assertIn("verified_zero_copy_shm_ipc", tm_ext["adopted_ids"])
 
 
 if __name__ == "__main__":

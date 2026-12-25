@@ -181,6 +181,15 @@ flowchart TD
 **准入物理公式（含 Dense vs MoE 专家膨胀模型）**：
 $$\text{Speedup}_{\text{SD}}(B, K) = \frac{\tau(K)\cdot T_{\text{verify}}(B, 1)}{T_{\text{draft}}(B, K) + T_{\text{verify}}(B, K+1)} \ge 1.10, \quad \tau(K) = \frac{1-\alpha^{K+1}}{1-\alpha}$$
 
+### 子图 E：架构保真主流技术注册表（`S1b` 全量决策矩阵与依赖/互斥求解）
+
+> **模型语义与架构不变铁律（Exact-Architecture Invariant）**：注册表**仅收录不更改原模型架构与计算语义**的系统、硬件、精确复用、分页、融合、精确数学恒等变换、无损拒绝采样投机与门禁量化技术；任何篡改模型架构或近似丢弃注意力的技术（如 Sparse Attention / Token Eviction / Pruning / Layer Skipping）在注册阶段即被硬拦截。
+
+所有 25 项已验证主流技术按 `L0` **6 条物理杠杆轴** 统一声明为 `TechniqueCard` 插件，经由关系图求解器（`REQUIRES / CONFLICTS / SYNERGIZES`）输出 `01b_technique_matrix.json`（每项必须明确标注 `ADOPTED`、`REJECTED` 或 `BLOCKED`，`G1` 核验 100% 覆盖且零冲突）：
+- **PagedAttention + 910B2C `block_size` 自动寻优**：平衡外部碎片、内部半块碎片、Radix 前缀对齐损失与昇腾 MTE2 突发搬运效率（`16 → 64/128`）；
+- **Prefill Radix Tree 自动决策**：检测 $h_{\text{prefix}} \ge 15\%$ 且热工作集 $\le 60\% M_{\text{KV\_avail}}$（防 LRU 抖动）时自动激活，并自动拉起 `PagedAttention`（`REQUIRES`）、非对称 Paged Prefill Attention（`L2`）、LPM 调度（`L4.2`）与 `Radix-Aware` 多维 DP 亲和路由（`SYNERGIZES`，防止多副本命中率除以 `DP`）；
+- **未来新技术热插拔**：新验证的系统优化只需新增一张 `TechniqueCard(..., modifies_model_architecture=False)`，核心图求解与门禁流程零修改。
+
 ---
 
 ## 三、核心数学公式与约束定义

@@ -12,6 +12,8 @@ description: >-
 
 Follow this directed build-and-verify workflow (`S0 → S7`) whenever optimizing LLM inference performance or deploying a model on Ascend NPUs / accelerators. **Never skip a Hard Gate (`G0–G6`)**; on failure, follow the rollback edge to the root-cause node.
 
+> **Exact-Architecture Invariant**: Only deploy **architecture-preserving** system, hardware, reuse, parallelism, scheduling, exact algebraic equivalence, rejection-sampled lossless speculative decoding, and precision-gated quantization techniques. **Never mutate model architecture or approximate Exact Attention** (no Sparse Attention / Token Eviction / Pruning / Layer Skipping).
+
 Read the complete visual DAGs, mathematical formulas, and detailed gate criteria in [references/framework_spec.md](./references/framework_spec.md).
 
 ## State Bus Directory
@@ -19,6 +21,7 @@ Read the complete visual DAGs, mathematical formulas, and detailed gate criteria
 Store all intermediate structured state files in a run workspace (default: `hw_opt_runs/<run_name>/`):
 - `00_hw_profile.json` (`S0` / `L0`)
 - `01_parallel_plan.json` (`S1` / `L5.1`)
+- `01b_technique_matrix.json` (`S1b` / Full 25-technique exact-architecture decision matrix: `ADOPTED / REJECTED / BLOCKED`)
 - `02_precision_dag.json` (`S2` / `L1 ↔ L0`)
 - `03_fusion_plan.json` (`S3` / `L3`)
 - `04_kernel_bench.json` (`S4-S5` / `L4.2a + L2`)
@@ -41,16 +44,25 @@ Store all intermediate structured state files in a run workspace (default: `hw_o
    python -m hw_opt_framework validate-gate --run-dir hw_opt_runs/default --gate G0
    ```
 
-### Phase 1 — `S1` & `S2` (`L5.1` Parallel Skeleton + `L1 ↔ L0` Precision/Layout Injection)
+### Phase 1 — `S1`, `S2` & `S1b` (`L5.1` Parallel Skeleton + `L1 ↔ L0` + Full Technique Registry Matrix)
 1. Plan topology-aware parallelism (`DP > intra-island TP > on-demand EP > inter-island PP`) and inject `AllReduce` barriers + `Quant/Dequant` nodes back into the `L0` DAG:
    ```bash
    python -m hw_opt_framework plan-s1-s2 \
      --run-dir hw_opt_runs/default \
-     --model-preset qwen3-30b-a3b \
      --precision w8a8 \
      --batch-local 16 --seq-len 1280 --max-seq-len 4096
    ```
-2. Verify **Gate `G1`** (checks HBM capacity `<= 92%`, zero cross-slow-link TP/EP, real-weight flag, and vendor quant shape cliffs):
+2. Run the **Mandatory Full-Catalog Technique Matrix (`S1b`)** across all 6 `L0` physical axes (`PagedAttention + 910B2C block_size`, `Prefill Radix Tree`, `Shared-Prefix Clone`, `Speculative Decoding`, `MLA Absorption`, `Context Parallelism`, `Dual-Batch Overlap`, `PD Disaggregation`, `Radix-Aware DP Routing`, etc.), resolving all `REQUIRES / CONFLICTS / SYNERGIZES` edges:
+   ```bash
+   python -m hw_opt_framework plan-techniques \
+     --run-dir hw_opt_runs/default \
+     --scenario enterprise \
+     --paged-mode auto --prefix-mode auto --prefix-hit-ratio 0.60 \
+     --spec-decode auto --draft-source ngram_lookup --accept-rate 0.80
+   ```
+   - Every registered technique MUST appear as `ADOPTED`, `REJECTED`, or `BLOCKED` with quantitative physical rationale (zero silent omissions).
+   - If the target model's `config.json` introduces a new verified system optimization not yet in `technique_registry.py`, register a new `TechniqueCard(..., modifies_model_architecture=False)` before proceeding.
+3. Verify **Gate `G1`** (checks HBM capacity `<= 92%`, zero cross-slow-link TP/EP, real-weight flag, vendor quant shape cliffs, AND 100% technique matrix coverage with zero conflicts/architecture mutations):
    ```bash
    python -m hw_opt_framework validate-gate --run-dir hw_opt_runs/default --gate G1
    ```

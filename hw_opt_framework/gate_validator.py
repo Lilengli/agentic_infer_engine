@@ -127,6 +127,27 @@ def validate_g1(run_dir: str | Path) -> GateResult:
             ">= 0.9900",
         ),
     ]
+    # Optional S1b Technique Decision Matrix audit (when present)
+    tm_path = rdir / "01b_technique_matrix.json"
+    tm_ok = True
+    if tm_path.exists():
+        tm = load_json(tm_path)
+        counts = tm.get("summary_counts", {})
+        accounted = sum(int(counts.get(k, 0)) for k in ("ADOPTED", "REJECTED", "BLOCKED"))
+        total = int(tm.get("total_registered_techniques", 0))
+        arch_inv = bool(tm.get("exact_architecture_invariant", False))
+        viols = tm.get("unresolved_violations", [])
+        tm_ok = arch_inv and (accounted == total and total > 0) and (len(viols) == 0)
+        checks.append(
+            GateCheckItem(
+                "technique_matrix_exact_arch_audit",
+                tm_ok,
+                f"exact_arch={arch_inv}, covered={accounted}/{total}, violations={len(viols)}",
+                "exact_arch=True & 100% covered & 0 violations",
+                detail="; ".join(viols),
+            )
+        )
+
     passed = all(c.passed for c in checks)
     rollback = None
     remediation: List[str] = []
@@ -135,10 +156,10 @@ def validate_g1(run_dir: str | Path) -> GateResult:
         remediation.append(
             "Adjust parallelism (S1) or enable quantization (S2): keep TP/EP strictly inside HCCS islands."
         )
-    elif not cliff_ok or not real_w_ok or not cossim_ok:
+    elif not cliff_ok or not real_w_ok or not cossim_ok or not tm_ok:
         rollback = "S2"
         remediation.append(
-            "Fix L1 precision/cliffs (keep lm_head & router/norms in BF16; export real ModelSlim weights)."
+            "Fix L1 precision/cliffs or technique matrix dependency/architecture violations before proceeding to S3."
         )
     return GateResult(
         gate_id="G1",

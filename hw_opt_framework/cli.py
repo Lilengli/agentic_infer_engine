@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from hw_opt_framework.gate_validator import diagnose_bottleneck, validate_gate
+from hw_opt_framework.kv_cache_planner import KVCacheWorkloadConfig
 from hw_opt_framework.l0_modeler import MODEL_PRESETS, TOPO_PRESET_TEXTS, run_l0_probe
 from hw_opt_framework.l1_l5_planner import PRECISION_PRESETS, run_s1_s2_planning
 from hw_opt_framework.l3_fusion_search import run_l3_search
@@ -20,6 +21,7 @@ from hw_opt_framework.schemas import (
     load_json,
 )
 from hw_opt_framework.spec_decode import DRAFT_SOURCES, SpecDecodeConfig, evaluate_speculative_decoding
+from hw_opt_framework.technique_registry import run_technique_matrix_planning
 
 
 def _print_gate(res: GateResult) -> None:
@@ -246,8 +248,60 @@ def _cmd_diagnose(args: argparse.Namespace) -> int:
     return 0 if diag.converged else 1
 
 
+def _cmd_plan_techniques(args: argparse.Namespace) -> int:
+    rdir = Path(args.run_dir)
+    p2 = load_json(rdir / "02_precision_dag.json")
+    ds = p2.get("dag_summary", {})
+    mean_s = int(getattr(args, "seq_len", None) or ds.get("seq_len", 1024))
+    max_s = int(getattr(args, "max_seq_len", None) or max(mean_s, 4096))
+    shared_g = int(getattr(args, "shared_group_size", 0) or (8 if args.scenario == "rl_rollout" else 1))
+
+    kv_cfg = KVCacheWorkloadConfig(
+        paged_mode=getattr(args, "paged_mode", "auto"),
+        prefix_mode=getattr(args, "prefix_mode", "auto"),
+        mean_seq_len=mean_s,
+        max_seq_len=max_s,
+        prefix_hit_ratio=float(getattr(args, "prefix_hit_ratio", 0.0)),
+        batch_shared_group_size=shared_g,
+    )
+    spec_cfg = SpecDecodeConfig(
+        mode=getattr(args, "spec_decode", "off"),
+        draft_source=getattr(args, "draft_source", "none"),
+        accept_rate=float(getattr(args, "accept_rate", 0.75)),
+        draft_params_b=float(getattr(args, "draft_params_b", 0.6)),
+    )
+    tm = run_technique_matrix_planning(
+        run_dir=rdir,
+        scenario=args.scenario,
+        kv_cfg=kv_cfg,
+        spec_cfg=spec_cfg,
+        lossless_only=bool(getattr(args, "lossless_only", False)),
+        is_mla_native=bool(getattr(args, "mla_native", False)),
+    )
+    sc = tm["summary_counts"]
+    kv = tm["kv_cache_and_radix_analysis"]
+    print(
+        f"[S1b Technique Matrix] Exact-Arch Invariant=True | Total={tm['total_registered_techniques']} "
+        f"(ADOPTED={sc['ADOPTED']}, REJECTED={sc['REJECTED']}, BLOCKED={sc['BLOCKED']})"
+    )
+    print(
+        f"  KV & Prefix: Paged={kv['use_paged_attention']} (block_size={kv['optimal_block_size']}) | "
+        f"PrefixMode={kv['prefix_reuse_mode']} (TTFT speedup={kv['predicted_prefill_ttft_speedup']}x)"
+    )
+    if tm["dependency_resolutions"]:
+        print("  Graph Resolutions:")
+        for r in tm["dependency_resolutions"]:
+            print(f"    * {r}")
+    print("  Full 6-Axis Decision Matrix:")
+    for row in tm["decision_matrix"]:
+        print(
+            f"    [{row['status']:<8}] {row['axis']:<16} | {row['tech_id']:<35} | {row['reason'][:85]}"
+        )
+    return 0
+
+
 def _cmd_run_demo(args: argparse.Namespace) -> int:
-    """Run full S0 -> S1/S2 -> S3 -> S4/S6 pipeline + G0/G1/G2/G4 checks in one shot."""
+    """Run full S0 -> S1/S2 -> S1b Technique Matrix -> S3 -> S4/S6 pipeline + Gate verification."""
     out_dir = Path(args.out_dir)
     _cmd_probe_l0(args)
     print()
@@ -257,6 +311,8 @@ def _cmd_run_demo(args: argparse.Namespace) -> int:
 
     args.run_dir = str(out_dir)
     _cmd_plan_s1_s2(args)
+    print()
+    _cmd_plan_techniques(args)
     print()
     g1 = validate_gate(out_dir, "G1")
     _print_gate(g1)
@@ -306,6 +362,27 @@ def build_parser() -> argparse.ArgumentParser:
     p1.add_argument("--force-ep", type=int, default=None)
     p1.add_argument("--dummy-weights", action="store_true")
     p1.set_defaults(func=_cmd_plan_s1_s2)
+
+    # plan-techniques
+    pt = sub.add_parser(
+        "plan-techniques",
+        help="S1b: Full 6-axis exact-architecture technique matrix (PagedAttn, RadixTree, SpecDecode, CP, PD, etc.)",
+    )
+    pt.add_argument("--run-dir", required=True)
+    pt.add_argument("--scenario", default="enterprise", choices=sorted(SCENARIO_PLAYBOOKS))
+    pt.add_argument("--seq-len", type=int, default=None)
+    pt.add_argument("--max-seq-len", type=int, default=None)
+    pt.add_argument("--paged-mode", default="auto", choices=["off", "auto", "on"])
+    pt.add_argument("--prefix-mode", default="auto", choices=["off", "auto", "static_clone", "radix_tree"])
+    pt.add_argument("--prefix-hit-ratio", type=float, default=0.0)
+    pt.add_argument("--shared-group-size", type=int, default=0)
+    pt.add_argument("--spec-decode", default="off", choices=["off", "auto", "on"])
+    pt.add_argument("--draft-source", default="none", choices=list(DRAFT_SOURCES))
+    pt.add_argument("--accept-rate", type=float, default=0.75)
+    pt.add_argument("--draft-params-b", type=float, default=0.6)
+    pt.add_argument("--lossless-only", action="store_true")
+    pt.add_argument("--mla-native", action="store_true")
+    pt.set_defaults(func=_cmd_plan_techniques)
 
     # search-l3
     p3 = sub.add_parser("search-l3", help="S3 (L3): Periodic Ring DAG exhaustive fusion search")
@@ -374,6 +451,12 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--draft-source", default="none", choices=list(DRAFT_SOURCES))
     pr.add_argument("--accept-rate", type=float, default=0.75)
     pr.add_argument("--draft-params-b", type=float, default=0.6)
+    pr.add_argument("--paged-mode", default="auto", choices=["off", "auto", "on"])
+    pr.add_argument("--prefix-mode", default="auto", choices=["off", "auto", "static_clone", "radix_tree"])
+    pr.add_argument("--prefix-hit-ratio", type=float, default=0.0)
+    pr.add_argument("--shared-group-size", type=int, default=0)
+    pr.add_argument("--lossless-only", action="store_true")
+    pr.add_argument("--mla-native", action="store_true")
     pr.set_defaults(func=_cmd_run_demo)
 
     return p
