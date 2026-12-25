@@ -1,0 +1,310 @@
+"""Comprehensive unit & end-to-end tests for hw_opt_framework (L0-L5 + S0-S7 + G0-G6)."""
+
+from __future__ import annotations
+
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+from hw_opt_framework.cli import main as cli_main
+from hw_opt_framework.gate_validator import diagnose_bottleneck, validate_gate
+from hw_opt_framework.l0_modeler import (
+    MODEL_PRESETS,
+    TOPO_PRESET_TEXTS,
+    comm_time_us,
+    compute_capacity_roofline,
+    compute_op_timing,
+    parse_npu_smi_topo,
+    run_l0_probe,
+)
+from hw_opt_framework.l1_l5_planner import (
+    PRECISION_PRESETS,
+    check_vendor_quant_shape_cliffs,
+    plan_parallelism_s1,
+    run_s1_s2_planning,
+)
+from hw_opt_framework.l3_fusion_search import run_l3_search
+from hw_opt_framework.l4_bucketing import (
+    build_scenario_distribution,
+    run_l4_planning,
+)
+from hw_opt_framework.schemas import HardwareSpec, PrecisionSpec, save_json
+
+
+class TestL0Modeler(unittest.TestCase):
+    def test_l0_1_three_stage_tile_pipeline_limits(self):
+        hw = HardwareSpec(hbm_bw_gbs=1000.0, cube_bf16_tflops=100.0, vec_fp32_tflops=10.0)
+        # Choose inputs giving exact T_mem=10us, T_cube=20us, T_vec=5us
+        q_bytes = 10 * 1000 * 1000  # 10 MB @ 1000 GB/s = 10 us
+        cube_flops = 20 * 100 * 1e6  # 20 us @ 100 TFLOPS
+        vec_flops = 5 * 10 * 1e6  # 5 us @ 10 TFLOPS
+
+        # K_tile = 1 -> exact serial sum = 35 us
+        t1, tm, tc, tv, bound = compute_op_timing(q_bytes, cube_flops, vec_flops, k_tile=1, hw=hw)
+        self.assertAlmostEqual(tm, 10.0, places=5)
+        self.assertAlmostEqual(tc, 20.0, places=5)
+        self.assertAlmostEqual(tv, 5.0, places=5)
+        self.assertAlmostEqual(t1, 35.0, places=5)
+        self.assertEqual(bound, "cube")
+
+        # K_tile = 5 -> max(20) + (10 + 5) / 5 = 23 us
+        t5, *_ = compute_op_timing(q_bytes, cube_flops, vec_flops, k_tile=5, hw=hw)
+        self.assertAlmostEqual(t5, 23.0, places=5)
+
+        # Large K_tile -> converges to max(T_mem, T_cube, T_vec) = 20 us
+        t_inf, *_ = compute_op_timing(q_bytes, cube_flops, vec_flops, k_tile=100000, hw=hw)
+        self.assertAlmostEqual(t_inf, 20.0, places=3)
+
+    def test_l0_4_parse_real_npu_smi_topo_2x2_and_3x1(self):
+        topo_2x2 = parse_npu_smi_topo(TOPO_PRESET_TEXTS["910b2c_4card_2x2"])
+        self.assertEqual(topo_2x2.num_devices, 4)
+        self.assertEqual(topo_2x2.hccs_islands, [["NPU3", "NPU5"], ["NPU12", "NPU14"]])
+        self.assertFalse(topo_2x2.is_asymmetric)
+        self.assertEqual(topo_2x2.link_matrix["NPU3"]["NPU12"], "SYS")
+        self.assertEqual(topo_2x2.link_matrix["NPU5"]["NPU12"], "PHB")
+
+        topo_3x1 = parse_npu_smi_topo(TOPO_PRESET_TEXTS["910b2c_4card_3x1"])
+        self.assertEqual(topo_3x1.hccs_islands, [["NPU1", "NPU2", "NPU5"], ["NPU14"]])
+        self.assertTrue(topo_3x1.is_asymmetric)
+
+    def test_l0_4_comm_zero_when_group_size_1(self):
+        hw = HardwareSpec()
+        self.assertEqual(comm_time_us(1024 * 1024, "allreduce", 1, "HCCS", hw), 0.0)
+        t_hccs = comm_time_us(65536, "allreduce", 2, "HCCS", hw)
+        t_sys = comm_time_us(65536, "allreduce", 2, "SYS", hw)
+        self.assertGreater(t_sys, t_hccs * 5.0)
+
+    def test_l0_3_capacity_qwen3_30b_bf16_vs_w8a8(self):
+        hw = HardwareSpec()
+        model = MODEL_PRESETS["qwen3-30b-a3b"]
+        cap_bf16_tp1 = compute_capacity_roofline(model, PRECISION_PRESETS["bf16"], hw, tp=1)
+        cap_w8a8_tp1 = compute_capacity_roofline(model, PRECISION_PRESETS["w8a8"], hw, tp=1)
+        cap_bf16_tp2 = compute_capacity_roofline(model, PRECISION_PRESETS["bf16"], hw, tp=2)
+
+        # BF16 TP=1 (~58 GB weights) cannot fit safely on 60.96 GB 910B2C; W8A8 TP=1 and BF16 TP=2 fit!
+        self.assertGreater(cap_bf16_tp1["weight_hbm_fraction"], 0.92)
+        self.assertLess(cap_w8a8_tp1["weight_hbm_fraction"], 0.65)
+        self.assertLess(cap_bf16_tp2["weight_hbm_fraction"], 0.65)
+
+
+class TestS1S2S3S4Pipeline(unittest.TestCase):
+    def test_s1_prefers_dp4_w8a8_and_dp2_tp2_bf16_and_flags_3x1(self):
+        hw = HardwareSpec()
+        model = MODEL_PRESETS["qwen3-30b-a3b"]
+        topo_2x2 = parse_npu_smi_topo(TOPO_PRESET_TEXTS["910b2c_4card_2x2"])
+        topo_3x1 = parse_npu_smi_topo(TOPO_PRESET_TEXTS["910b2c_4card_3x1"])
+
+        # W8A8 on 2+2 -> DP=4 x TP=1 (DP-first zero comm!)
+        plan_w8a8 = plan_parallelism_s1(hw, topo_2x2, model, PRECISION_PRESETS["w8a8"])
+        self.assertEqual((plan_w8a8.dp, plan_w8a8.tp, plan_w8a8.pp), (4, 1, 1))
+        self.assertFalse(plan_w8a8.crosses_slow_link)
+        self.assertEqual(plan_w8a8.hccl_base_ports, [60000, 60100, 60200, 60300])
+
+        # BF16 on 2+2 -> DP=2 x TP=2 strictly inside HCCS islands!
+        plan_bf16 = plan_parallelism_s1(hw, topo_2x2, model, PRECISION_PRESETS["bf16"])
+        self.assertEqual((plan_bf16.dp, plan_bf16.tp, plan_bf16.pp), (2, 2, 1))
+        self.assertFalse(plan_bf16.crosses_slow_link)
+        self.assertEqual(plan_bf16.intra_group_worst_link, "HCCS")
+
+        # BF16 on 3+1 asymmetric topo -> forcing DP=2xTP=2 MUST flag slow-link crossing!
+        plan_3x1_forced = plan_parallelism_s1(
+            hw, topo_3x1, model, PRECISION_PRESETS["bf16"], force_dp=2, force_tp=2
+        )
+        self.assertTrue(plan_3x1_forced.crosses_slow_link)
+        self.assertTrue(any("slow link" in w.lower() for w in plan_3x1_forced.warnings))
+
+    def test_l1_3_vendor_shape_cliff_detection(self):
+        model = MODEL_PRESETS["qwen3-30b-a3b"]
+        bad_prec = PrecisionSpec(name="bad_lm_int8", lm_head_bits=8, router_norm_bits=8)
+        cliffs = check_vendor_quant_shape_cliffs(model, bad_prec, tp=1)
+        self.assertTrue(any("65535" in c for c in cliffs))
+        self.assertTrue(any("router" in c.lower() for c in cliffs))
+
+    def test_l3_periodic_ring_cross_layer_fusion_w8a8_and_bf16(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: W8A8 DP=4 (TP=1) -> must discover cross-layer fusion across Tail -> Head!
+            d_w8 = Path(tmp) / "w8a8"
+            run_l0_probe(d_w8, model_preset="qwen3-30b-a3b", topo_preset="910b2c_4card_2x2")
+            run_s1_s2_planning(d_w8, precision_name="w8a8", batch_local=16, seq_len=1280)
+            res_w8 = run_l3_search(d_w8)
+
+            st = res_w8["search_stats"]
+            m = res_w8["metrics"]
+            # Candidate pool stays compact (~dozens to ~hundreds)
+            self.assertGreaterEqual(st["legal_pruned_subgraphs"], 20)
+            self.assertLessEqual(st["legal_pruned_subgraphs"], 150)
+            # Must fuse across layer boundary (moe_weighted_sum -> residual_add_1 -> input_rmsnorm -> ...)
+            self.assertGreaterEqual(len(st["cross_layer_boundary_fusions"]), 1)
+            # Must strictly save DRAM traffic & reduce kernel launches
+            self.assertGreater(m["layer_dram_saved_bytes"], 0)
+            self.assertLess(st["fused_kernel_launches_per_layer"], st["unfused_kernel_launches_per_layer"])
+            self.assertTrue(validate_gate(d_w8, "G0").passed)
+            self.assertTrue(validate_gate(d_w8, "G1").passed)
+            self.assertTrue(validate_gate(d_w8, "G2").passed)
+
+            # Case 2: BF16 DP=2 x TP=2 -> AllReduce barrier separates tail, still reduces DRAM & passes G2
+            d_bf16 = Path(tmp) / "bf16"
+            run_l0_probe(d_bf16, model_preset="qwen3-30b-a3b", topo_preset="910b2c_4card_2x2")
+            run_s1_s2_planning(d_bf16, precision_name="bf16", batch_local=16, seq_len=1024)
+            res_bf16 = run_l3_search(d_bf16)
+            self.assertGreater(res_bf16["metrics"]["layer_dram_saved_bytes"], 0)
+            self.assertTrue(validate_gate(d_bf16, "G1").passed)
+            self.assertTrue(validate_gate(d_bf16, "G2").passed)
+
+    def test_l4_2_varlen_regret_and_joint_dp_buckets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "rl"
+            run_l0_probe(d, model_preset="qwen3-30b-a3b", topo_preset="910b2c_4card_2x2")
+            run_s1_s2_planning(d, precision_name="bf16", batch_local=16, seq_len=1024)
+            run_l3_search(d)
+            cfg = run_l4_planning(d, scenario="rl_rollout", max_batch=32, max_variants=2)
+
+            bp = cfg["bucketing_plan"]
+            self.assertLessEqual(len(bp["optimal_buckets"]), 7)
+            self.assertEqual(bp["optimal_buckets"][-1], 32)
+            self.assertLess(bp["expected_pad_waste_pct"], 15.0)
+            self.assertTrue(validate_gate(d, "G4").passed)
+
+            # Long-context scenario must pick SplitKV_FlashDecoding as dominant attention variant
+            samples_lc = build_scenario_distribution("long_context", max_batch=16)
+            self.assertAlmostEqual(sum(s.prob for s in samples_lc), 1.0, places=6)
+            cfg_lc = run_l4_planning(d, scenario="long_context", max_batch=16, max_variants=2)
+            attn_mass = cfg_lc["varlen_variant_selection"]["decode_attention"]["winner_probability_mass"]
+            self.assertGreater(attn_mass.get("SplitKV_FlashDecoding", 0.0), 0.7)
+
+
+class TestGatesAndDiagnosisRouter(unittest.TestCase):
+    def test_all_diagnosis_branches_and_g3_g5_gates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "diag"
+            run_l0_probe(d, model_preset="qwen3-30b-a3b", topo_preset="910b2c_4card_2x2")
+            run_s1_s2_planning(d, precision_name="w8a8", batch_local=16, seq_len=1280)
+            p3 = run_l3_search(d)
+            q_ref = p3["metrics"]["full_model_dram_gb_fused_ref"]
+
+            # G3 fail -> pass
+            save_json(
+                d / "04_kernel_bench.json",
+                {
+                    "kernels": [
+                        {
+                            "name": "FusedDequantSwigluDynQuant",
+                            "cossim": 0.999,
+                            "boundary_multi_iter_stress_pass": False,
+                            "zero_d2h_sync": True,
+                            "speedup_vs_vendor": 1.8,
+                        }
+                    ]
+                },
+            )
+            g3_fail = validate_gate(d, "G3")
+            self.assertFalse(g3_fail.passed)
+            self.assertEqual(g3_fail.rollback_target, "S5")
+
+            save_json(
+                d / "04_kernel_bench.json",
+                {
+                    "kernels": [
+                        {
+                            "name": "FusedDequantSwigluDynQuant",
+                            "cossim": 0.999,
+                            "boundary_multi_iter_stress_pass": True,
+                            "zero_d2h_sync": True,
+                            "speedup_vs_vendor": 1.8,
+                        }
+                    ]
+                },
+            )
+            self.assertTrue(validate_gate(d, "G3").passed)
+
+            # Helper to write 06_e2e_audit_report.json and test every branch of G6 Diagnosis Router
+            def run_case(tel_overrides, mc_overrides=None, sla_overrides=None):
+                rep = {
+                    "fairness_audit": {
+                        "both_engines_real_weights": True,
+                        "same_workload_and_protocol": True,
+                    },
+                    "multi_card_metrics": {
+                        "replica_load_imbalance_pct": 4.0,
+                        "zero_cross_dp_lockstep": True,
+                        **(mc_overrides or {}),
+                    },
+                    "sla_check": {
+                        "ttft_met": True,
+                        "tpot_met": True,
+                        **(sla_overrides or {}),
+                    },
+                    "telemetry": {
+                        "comm_and_replica_idle_pct": 2.0,
+                        "host_bubble_pct": 4.0,
+                        "pad_waste_pct": 5.0,
+                        "straggler_tail_pct": 3.0,
+                        "msprof_actual_dram_gb_per_step": q_ref * 1.04,
+                        "effective_hbm_bw_util_pct": 82.0,
+                        "effective_compute_util_pct": 70.0,
+                        "is_compute_bound": False,
+                        **tel_overrides,
+                    },
+                }
+                save_json(d / "06_e2e_audit_report.json", rep)
+                return diagnose_bottleneck(d)
+
+            # Branch 1a: L5.1/L5.2 comm overhead
+            r1 = run_case({"comm_and_replica_idle_pct": 24.0})
+            self.assertFalse(r1.converged)
+            self.assertEqual(r1.rollback_node, "S1")
+
+            # Branch 1b: L5.3 replica imbalance
+            r1b = run_case({}, mc_overrides={"replica_load_imbalance_pct": 22.0})
+            self.assertFalse(r1b.converged)
+            self.assertEqual(r1b.rollback_node, "S7")
+
+            # Branch 2: L4 PadWaste / Host bubble
+            r2 = run_case({"pad_waste_pct": 28.0})
+            self.assertEqual(r2.rollback_node, "S6")
+
+            # Branch 3: L3 excess DRAM traffic
+            r3 = run_case({"msprof_actual_dram_gb_per_step": q_ref * 1.35})
+            self.assertEqual(r3.rollback_node, "S3")
+
+            # Branch 4: L2 low HBM BW util
+            r4 = run_case({"effective_hbm_bw_util_pct": 52.0})
+            self.assertEqual(r4.rollback_node, "S5")
+
+            # Branch 5: Near SOL yet SLA unmet -> L1 / MTP
+            r5 = run_case({}, sla_overrides={"tpot_met": False})
+            self.assertEqual(r5.rollback_node, "S2")
+
+            # Branch 6: Converged!
+            r6 = run_case({})
+            self.assertTrue(r6.converged)
+            self.assertTrue(validate_gate(d, "G5").passed)
+            self.assertTrue(validate_gate(d, "G6").passed)
+
+    def test_cli_run_demo_exit_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = cli_main(
+                [
+                    "run-demo",
+                    "--out-dir",
+                    tmp,
+                    "--model-preset",
+                    "qwen3-30b-a3b",
+                    "--topo-preset",
+                    "910b2c_4card_2x2",
+                    "--precision",
+                    "w8a8",
+                    "--batch-local",
+                    "16",
+                    "--seq-len",
+                    "1280",
+                    "--scenario",
+                    "enterprise",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

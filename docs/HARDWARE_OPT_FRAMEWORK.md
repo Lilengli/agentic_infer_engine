@@ -1,0 +1,72 @@
+# L0–L5 硬件推理优化框架与可执行工具集（`hw_opt_framework`）
+
+本文档定义了面向 AI Agent 的自下而上 **6 层硬件推理优化框架（`L0 → L5`）** 及配套的 **图式构建流程（`S0 → S7`）、硬门禁校验（`G0 → G6`）与可执行求解器**。
+
+完整架构图、数学定义及 Agent 触发技能见：
+- Agent Workspace Skill：[`.agents/skills/hw-opt-framework/SKILL.md`](../.agents/skills/hw-opt-framework/SKILL.md)
+- 完整图式规范与 Mermaid 总图：[`.agents/skills/hw-opt-framework/references/framework_spec.md`](../.agents/skills/hw-opt-framework/references/framework_spec.md)
+
+---
+
+## 1. 模块组成
+
+| 模块文件 | 对应层级/节点 | 核心功能 |
+| :--- | :--- | :--- |
+| `hw_opt_framework/schemas.py` | 全流程状态总线 | 7 个标准 JSON 工件（`00_hw_profile.json` ～ `06_e2e_audit_report.json`）数据结构与序列化 |
+| `hw_opt_framework/l0_modeler.py` | `S0` (`L0.1–L0.5`) | 零拟合参数 3 段 Tile 流水线模型、2 级内存（`DRAM ↔ SRAM`）、容量边界、`npu-smi info -t topo` 解析与 HCCS 岛提取、$\alpha$-$\beta$ 通信模型、NPU 实测/CPU 离线双模式 |
+| `hw_opt_framework/l1_l5_planner.py` | `S1–S2` (`L5.1 + L1 ↔ L0`) | 拓扑岛并行骨架规划（DP 优先 > 岛内 TP > 按需 EP > 跨岛 PP）、`3+1` 非对称拓扑告警、模块混合精度与厂商 Shape 断崖检查、将 `AllReduce` 与 `Quant/Dequant` 节点写回周期环形计算图 |
+| `hw_opt_framework/l3_fusion_search.py` | `S3` (`L3.1–L3.4`) | 周期环形 DAG（含 `Layer[L].Tail → Layer[L+1].Head` 跨层回绕边）、硬屏障切分、SRAM 容量与凸性剪枝、动态规划精确求最小 DRAM 流量 + 最小流水耗时 + 峰值激活显存下降 |
+| `hw_opt_framework/l4_bucketing.py` | `S4/S6` (`L4.2`) | 变长分布 $P(B, S_q, S_{\text{kv}})$ 下的 Expected Regret 算子变体筛选、受 $G_{\max}$ 与拐点 $B_{\text{cross}}$ 约束的联合 DP 最优静态分桶与变体绑定 |
+| `hw_opt_framework/gate_validator.py` | `G0–G6` & 诊断路由 | 全 7 级 Hard Gate 自动检查器 + `msprof`/Wall-Clock 闭环瓶颈诊断路由器（输出精确回退节点与整改动作） |
+| `hw_opt_framework/cli.py` | 统一命令行 | `python -m hw_opt_framework {probe-l0, plan-s1-s2, search-l3, plan-l4, validate-gate, diagnose, run-demo}` |
+
+---
+
+## 2. 快速运行示例
+
+### 在本地 CPU（离线规划模式）一键跑通 `S0 → S4` 演示
+```bash
+# 示例 A：Qwen3-30B-A3B DP=4 x TP=1 W8A8（4卡 2+2 HCCS 岛，企业级并发 B_local=16）
+python -m hw_opt_framework run-demo \
+  --out-dir /tmp/hw_opt_demo_w8a8 \
+  --model-preset qwen3-30b-a3b \
+  --topo-preset 910b2c_4card_2x2 \
+  --precision w8a8 \
+  --batch-local 16 --seq-len 1280 --max-seq-len 4096 \
+  --scenario enterprise
+
+# 示例 B：Qwen3-30B-A3B DP=2 x TP=2 BF16（4卡 2+2 HCCS 岛，RL Rollout 场景）
+python -m hw_opt_framework run-demo \
+  --out-dir /tmp/hw_opt_demo_bf16 \
+  --model-preset qwen3-30b-a3b \
+  --topo-preset 910b2c_4card_2x2 \
+  --precision bf16 \
+  --batch-local 16 --seq-len 1024 --max-seq-len 2048 \
+  --scenario rl_rollout
+
+# 示例 C：检测 3+1 非对称拓扑对 BF16 DP=2xTP=2 的自动拦截告警
+python -m hw_opt_framework run-demo \
+  --out-dir /tmp/hw_opt_demo_3x1 \
+  --model-preset qwen3-30b-a3b \
+  --topo-preset 910b2c_4card_3x1 \
+  --precision bf16 \
+  --batch-local 16 --seq-len 1024 --max-seq-len 2048 \
+  --scenario enterprise
+```
+
+### 在远端 Ascend 910B2C NPU 节点上实测运行 `S0`
+```bash
+# 自动调用 npu-smi info -t topo + torch_npu HBM 带宽实测
+python -m hw_opt_framework probe-l0 \
+  --out-dir hw_opt_runs/live_910b2c \
+  --model-preset qwen3-30b-a3b \
+  --live-npu
+```
+
+### 逐级 Gate 校验与闭环诊断
+```bash
+python -m hw_opt_framework validate-gate --run-dir /tmp/hw_opt_demo_w8a8 --gate G0
+python -m hw_opt_framework validate-gate --run-dir /tmp/hw_opt_demo_w8a8 --gate G1
+python -m hw_opt_framework validate-gate --run-dir /tmp/hw_opt_demo_w8a8 --gate G2
+python -m hw_opt_framework diagnose --run-dir /tmp/hw_opt_demo_w8a8
+```
