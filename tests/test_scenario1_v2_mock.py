@@ -1,0 +1,248 @@
+"""CPU Parity, Causality, SpecDecode Losslessness & Ascend C Static Hygiene Tests for Scenario-1 V2."""
+
+from __future__ import annotations
+
+import re
+import sys
+import unittest
+from pathlib import Path
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from musmith_npu.config import Qwen3MoEConfig
+from musmith_npu.dist_utils import DistContext
+from musmith_npu.engine import EngineConfig, SpecializedEngine
+from musmith_npu.kv_cache import StaticKVCache
+from musmith_npu.model import Qwen3MoEModel
+from musmith_npu.weights import _quantize_nk_to_kn_int8
+
+
+def _make_tiny_cfg() -> Qwen3MoEConfig:
+    return Qwen3MoEConfig(
+        hidden_size=128,
+        num_hidden_layers=3,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        moe_intermediate_size=64,
+        num_experts=8,
+        num_experts_per_tok=2,
+        norm_topk_prob=True,
+        vocab_size=256,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        eos_token_id=255,
+    )
+
+
+def _init_random_model_weights(model: Qwen3MoEModel, seed: int = 1234) -> None:
+    g = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "weight" in name and "norm" in name:
+                p.fill_(1.0)
+            else:
+                p.copy_(torch.randn(p.shape, generator=g, dtype=torch.float32).to(p.dtype) * 0.05)
+        for name, b in model.named_buffers():
+            if b.dtype == torch.int8:
+                b.copy_(torch.randint(-64, 64, b.shape, generator=g, dtype=torch.int8))
+            elif "scale" in name:
+                b.copy_(torch.rand(b.shape, generator=g, dtype=torch.float32) * 0.01 + 0.002)
+
+
+def _clone_w8a8_model_state(src: Qwen3MoEModel, dst: Qwen3MoEModel) -> None:
+    with torch.no_grad():
+        src_sd = src.state_dict()
+        dst_sd = dst.state_dict()
+        for k, v in dst_sd.items():
+            if k in src_sd and src_sd[k].shape == v.shape and src_sd[k].dtype == v.dtype:
+                v.copy_(src_sd[k])
+        # Handle bf16 -> w8a8 attention weight conversion cleanly when testing attn_quant modes
+        for l_src, l_dst in zip(src.layers, dst.layers):
+            if (not l_src.is_qkv_w8a8) and l_dst.is_qkv_w8a8:
+                q_i8, q_sc = _quantize_nk_to_kn_int8(l_src.wqkv)
+                l_dst.wqkv_i8.copy_(q_i8)
+                l_dst.wqkv_scale.copy_(q_sc)
+            if (not l_src.is_o_w8a8) and l_dst.is_o_w8a8:
+                o_i8, o_sc = _quantize_nk_to_kn_int8(l_src.wo)
+                l_dst.wo_i8.copy_(o_i8)
+                l_dst.wo_scale.copy_(o_sc)
+
+
+class TestScenario1V2Parity(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cfg = _make_tiny_cfg()
+        self.ctx = DistContext(rank=0, world_size=1, local_rank=0, device=torch.device("cpu"), is_npu=False)
+
+    def test_cross_layer_fusion_exact_parity_w8a8(self):
+        m_ref = Qwen3MoEModel(
+            self.cfg, self.ctx, max_seq_len=128, dtype=torch.float32,
+            quant="w8a8", enable_cross_layer_fusion=False,
+        )
+        m_fus = Qwen3MoEModel(
+            self.cfg, self.ctx, max_seq_len=128, dtype=torch.float32,
+            quant="w8a8", enable_cross_layer_fusion=True,
+        )
+        _init_random_model_weights(m_ref, seed=42)
+        _clone_w8a8_model_state(m_ref, m_fus)
+
+        for bsz in (1, 2, 4):
+            prompt = torch.randint(1, 200, (bsz, 16), dtype=torch.int64)
+            kv_ref = StaticKVCache(self.cfg.num_hidden_layers, bsz, 2, 128, 32, torch.float32, torch.device("cpu"))
+            kv_fus = StaticKVCache(self.cfg.num_hidden_layers, bsz, 2, 128, 32, torch.float32, torch.device("cpu"))
+
+            t0_ref = m_ref.forward_prefill(prompt, kv_ref, start_pos=0)
+            t0_fus = m_fus.forward_prefill(prompt, kv_fus, start_pos=0)
+            self.assertTrue(torch.equal(t0_ref, t0_fus))
+
+            mask_bool = torch.ones((1, 1, 1, 128), dtype=torch.bool)
+            mask_bool[:, :, :, :16].fill_(False)
+            mask_f32 = torch.full((1, 1, 1, 128), -1e4, dtype=torch.float32)
+            mask_f32[:, :, :, :16].zero_()
+
+            tok = t0_ref.unsqueeze(1)
+            for step in range(6):
+                pos = 16 + step
+                mask_bool[:, :, :, pos].fill_(False)
+                mask_f32[:, :, :, pos].zero_()
+                pos_t = torch.tensor([pos], dtype=torch.int64)
+                lg_ref = m_ref.forward_decode(tok, kv_ref, pos_t, mask_bool, mask_f32, return_logits=True)
+                lg_fus = m_fus.forward_decode(tok, kv_fus, pos_t, mask_bool, mask_f32, return_logits=True)
+                max_err = (lg_ref - lg_fus).abs().max().item()
+                self.assertLess(max_err, 1e-4, f"Cross-layer fusion logit drift at B={bsz} step={step}: {max_err}")
+                tok = lg_ref.argmax(dim=-1, keepdim=True)
+
+    def test_attn_quant_modes_qkv_w8a8_and_full_w8a8_fidelity(self):
+        m_bf = Qwen3MoEModel(
+            self.cfg, self.ctx, max_seq_len=128, dtype=torch.float32,
+            quant="w8a8", attn_quant="bf16", enable_cross_layer_fusion=True,
+        )
+        m_qkv = Qwen3MoEModel(
+            self.cfg, self.ctx, max_seq_len=128, dtype=torch.float32,
+            quant="w8a8", attn_quant="qkv_w8a8", enable_cross_layer_fusion=True,
+        )
+        m_all = Qwen3MoEModel(
+            self.cfg, self.ctx, max_seq_len=128, dtype=torch.float32,
+            quant="w8a8", attn_quant="w8a8", enable_cross_layer_fusion=True,
+        )
+        _init_random_model_weights(m_bf, seed=77)
+        _clone_w8a8_model_state(m_bf, m_qkv)
+        _clone_w8a8_model_state(m_bf, m_all)
+
+        torch.manual_seed(777)
+        prompt = torch.randint(1, 200, (2, 12), dtype=torch.int64)
+        for name, m_cand in (("qkv_w8a8", m_qkv), ("w8a8", m_all)):
+            kv_ref = StaticKVCache(self.cfg.num_hidden_layers, 2, 2, 128, 32, torch.float32, torch.device("cpu"))
+            kv_c = StaticKVCache(self.cfg.num_hidden_layers, 2, 2, 128, 32, torch.float32, torch.device("cpu"))
+            lg_ref = m_bf.forward_prefill(prompt, kv_ref, start_pos=0, return_logits=True)
+            lg_c = m_cand.forward_prefill(prompt, kv_c, start_pos=0, return_logits=True)
+            cos = torch.nn.functional.cosine_similarity(lg_ref.flatten(), lg_c.flatten(), dim=0).item()
+            self.assertGreater(cos, 0.99, f"Prefill CosSim too low for attn_quant={name}: {cos}")
+
+            mask_b = torch.ones((1, 1, 1, 128), dtype=torch.bool)
+            mask_b[:, :, :, :13].fill_(False)
+            mask_f = torch.full((1, 1, 1, 128), -1e4, dtype=torch.float32)
+            mask_f[:, :, :, :13].zero_()
+            pos_t = torch.tensor([12], dtype=torch.int64)
+            tok = lg_ref.argmax(dim=-1, keepdim=True)
+            d_ref = m_bf.forward_decode(tok, kv_ref, pos_t, mask_b, mask_f, return_logits=True)
+            d_c = m_cand.forward_decode(tok, kv_c, pos_t, mask_b, mask_f, return_logits=True)
+            cos_d = torch.nn.functional.cosine_similarity(d_ref.flatten(), d_c.flatten(), dim=0).item()
+            self.assertGreater(cos_d, 0.99, f"Decode CosSim too low for attn_quant={name}: {cos_d}")
+
+    def test_in_graph_step_advance_and_unroll_exact_parity(self):
+        eng_cfg = EngineConfig(
+            model_dir="mock", max_batch_size=2, max_seq_len=128,
+            dtype=torch.float32, use_aclgraph=False, quant="w8a8",
+            enable_cross_layer_fusion=True,
+        )
+        eng = SpecializedEngine(eng_cfg, self.ctx, model_cfg=self.cfg, load_weights=False, verbose=False)
+        _init_random_model_weights(eng.model, seed=99)
+
+        prompt = torch.randint(1, 200, (2, 16), dtype=torch.int64)
+        res_classic = eng.generate(prompt, max_new_tokens=13, stop_on_eos=False)
+
+        # Simulate in-graph unroll=4 path directly on CPU and verify BIT-EXACT token sequence!
+        eng.kv_cache.reset()
+        first_tok = eng.model.forward_prefill(prompt, eng.kv_cache, start_pos=0)
+        slot = eng._get_or_create_slot(2, 128, for_graph=False, unroll=4)
+        eng._init_kv_mask_for_prefill(slot, 16)
+        slot.token_ids[:, 0].copy_(first_tok)
+        slot.pos_index.fill_(16)
+        slot.step_idx.fill_(1)
+        slot.out_buf[:, 0].copy_(first_tok)
+        for _ in range(3):  # 3 * 4 = 12 steps -> 13 total tokens
+            _ = eng._run_in_graph_steps(slot, kv_window=128)
+        self.assertTrue(torch.equal(res_classic.output_ids, slot.out_buf[:, :13]))
+        self.assertEqual(int(slot.pos_index.item()), 16 + 12)
+        self.assertEqual(int(slot.step_idx.item()), 1 + 12)
+
+    def test_lossless_ngram_speculative_decoding_bit_identical_to_greedy(self):
+        """N-gram Speculative Decoding MUST match standard greedy decode 100% bit-for-bit!"""
+        cfg_base = EngineConfig(
+            model_dir="mock", max_batch_size=1, max_seq_len=128,
+            dtype=torch.float32, use_aclgraph=False, quant="bf16", spec_decode="off",
+        )
+        cfg_spec = EngineConfig(
+            model_dir="mock", max_batch_size=1, max_seq_len=128,
+            dtype=torch.float32, use_aclgraph=False, quant="bf16", spec_decode="ngram", spec_k=4,
+        )
+        eng_base = SpecializedEngine(cfg_base, self.ctx, model_cfg=self.cfg, load_weights=False, verbose=False)
+        eng_spec = SpecializedEngine(cfg_spec, self.ctx, model_cfg=self.cfg, load_weights=False, verbose=False)
+        _init_random_model_weights(eng_base.model, seed=555)
+        eng_spec.model.load_state_dict(eng_base.model.state_dict())
+
+        # Repetitive prompt that triggers multiple N-gram draft matches + partial/full rejections!
+        pattern = [10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 11, 22, 33, 10, 20, 30]
+        prompt = torch.tensor([pattern], dtype=torch.int64)
+        res_base = eng_base.generate(prompt, max_new_tokens=20, stop_on_eos=False)
+        res_spec = eng_spec.generate(prompt, max_new_tokens=20, stop_on_eos=False)
+        self.assertTrue(
+            torch.equal(res_base.output_ids, res_spec.output_ids),
+            f"Speculative decode diverged from exact greedy!\nbase={res_base.output_ids}\nspec={res_spec.output_ids}",
+        )
+
+    def test_static_ascend_c_syntax_and_sync_hygiene_audit(self):
+        """Static audit of all Scenario-1 V2 Ascend C kernels: balanced braces, SetFlag/WaitFlag pairing, 16-op exports."""
+        kernel_files = [
+            ROOT / "csrc/FusedAddRmsNormDynQuant/question/op_kernel/fused_add_rms_norm_dyn_quant.cpp",
+            ROOT / "csrc/FusedDequantGatherAddRmsNorm/question/op_kernel/fused_dequant_gather_add_rms_norm.cpp",
+            ROOT / "csrc/FusedQkNormRopeKvScatter/question/op_kernel/fused_qk_norm_rope_kv_scatter.cpp",
+            ROOT / "csrc/IndexedCubeGemvInt8/question/op_host/indexed_cube_gemv_int8.cpp",
+            ROOT / "csrc/IndexedCubeGemv/question/op_host/indexed_cube_gemv.cpp",
+            ROOT / "csrc/FusedAddRmsNormDynQuant/question/op_host/fused_add_rms_norm_dyn_quant.cpp",
+            ROOT / "csrc/FusedDequantGatherAddRmsNorm/question/op_host/fused_dequant_gather_add_rms_norm.cpp",
+        ]
+        for path in kernel_files:
+            src = path.read_text(encoding="utf-8")
+            self.assertEqual(src.count("{"), src.count("}"), f"Unbalanced braces in {path}")
+            self.assertEqual(src.count("("), src.count(")"), f"Unbalanced parens in {path}")
+            if "op_kernel" in str(path):
+                self.assertIn("KERNEL_TASK_TYPE_DEFAULT", src, f"Missing KERNEL_TASK_TYPE_DEFAULT in {path}")
+                # Every SetFlag<HardEvent::X>(ev) must have matching WaitFlag<HardEvent::X>(ev)
+                sets = re.findall(r"SetFlag<HardEvent::(\w+)>\((\w+)\)", src)
+                waits = re.findall(r"WaitFlag<HardEvent::(\w+)>\((\w+)\)", src)
+                self.assertEqual(sorted(sets), sorted(waits), f"Unpaired SetFlag/WaitFlag in {path}")
+                # Multi-iteration MTE3 hygiene check on new kernels
+                if "FusedAddRmsNorm" in str(path) or "FusedDequantGatherAddRmsNorm" in str(path):
+                    self.assertIn("HardEvent::MTE3_V", src)
+                    self.assertIn("HardEvent::MTE3_S", src)
+                    self.assertIn("HardEvent::V_MTE2", src)
+            else:
+                self.assertIn("OP_ADD(", src, f"Missing OP_ADD in {path}")
+                self.assertIn("REGISTER_TILING_DATA_CLASS(", src, f"Missing REGISTER_TILING_DATA_CLASS in {path}")
+
+        # Combined pybind.cpp on op #16 must export ALL 16 ops
+        pybind16 = (ROOT / "csrc/FusedDequantGatherAddRmsNorm/validation/pybind.cpp").read_text(encoding="utf-8")
+        exported = re.findall(r'm\.def\("(\w+)"', pybind16)
+        self.assertEqual(len(exported), 16, f"Expected 16 exported ops, found {len(exported)}: {exported}")
+        self.assertIn("fused_add_rms_norm_dyn_quant", exported)
+        self.assertIn("fused_dequant_gather_add_rms_norm", exported)
+
+
+if __name__ == "__main__":
+    unittest.main()

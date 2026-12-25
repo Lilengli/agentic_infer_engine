@@ -114,6 +114,17 @@ def apply_rotary_pos_emb(
     return q_embed, k_embed
 
 
+_CACHED_CAUSAL_MASK_2048: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_cached_causal_mask_2048(device: torch.device) -> torch.Tensor:
+    m = _CACHED_CAUSAL_MASK_2048.get(device)
+    if m is None:
+        m = torch.triu(torch.ones((2048, 2048), dtype=torch.bool, device=device), diagonal=1)
+        _CACHED_CAUSAL_MASK_2048[device] = m
+    return m
+
+
 def prefill_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -129,10 +140,29 @@ def prefill_attention(
     s_kv = k.shape[2]
 
     if backend in ("auto", "pfa") and HAS_TORCH_NPU and q.device.type == "npu":
-        if hasattr(torch_npu, "npu_prompt_flash_attention") and s_q == s_kv:
-            # Causal lower-triangular mask: True means masked out in CANN PFA
+        if hasattr(torch_npu, "npu_prompt_flash_attention") and s_kv >= s_q:
+            if s_q == s_kv:
+                # Scenario-1 V2 (Stage-5B backport): CANN sparse_mode=2 skips upper-triangle FLOPs (2x faster!)
+                # using one cached 2048x2048 mask (eliminates 48 mask allocations per Prefill!).
+                try:
+                    return torch_npu.npu_prompt_flash_attention(
+                        q,
+                        k,
+                        v,
+                        atten_mask=_get_cached_causal_mask_2048(q.device),
+                        num_heads=num_q_heads,
+                        num_key_value_heads=num_kv_heads,
+                        input_layout="BNSD",
+                        scale_value=scale,
+                        sparse_mode=2,
+                    )
+                except Exception:
+                    pass
+            # Exact causal mask for multi-token verify/chunked prefill (s_kv > s_q) or sparse_mode=2 fallback:
+            # True means masked out in CANN PFA; query i attends to keys 0 .. (s_kv - s_q + i).
             atten_mask = torch.triu(
-                torch.ones((s_q, s_kv), dtype=torch.bool, device=q.device), diagonal=1
+                torch.ones((s_q, s_kv), dtype=torch.bool, device=q.device),
+                diagonal=(s_kv - s_q + 1),
             )
             return torch_npu.npu_prompt_flash_attention(
                 q,
@@ -154,9 +184,16 @@ def prefill_attention(
     else:
         k_exp, v_exp = k, v
 
-    return F.scaled_dot_product_attention(
-        q, k_exp, v_exp, is_causal=(s_q == s_kv), scale=scale
+    if s_q == s_kv:
+        return F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=True, scale=scale)
+    if s_q == 1:
+        return F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=False, scale=scale)
+    # Multi-token verification / chunked prefill (1 < s_q < s_kv): exact causal offset mask (True = attend in PyTorch SDPA)
+    sdpa_mask = ~torch.triu(
+        torch.ones((s_q, s_kv), dtype=torch.bool, device=q.device),
+        diagonal=(s_kv - s_q + 1),
     )
+    return F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=sdpa_mask, scale=scale)
 
 
 def decode_attention(

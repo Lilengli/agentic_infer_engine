@@ -32,6 +32,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-aclgraph", action="store_true", help="Disable ACLGraph (run Eager mode)")
     p.add_argument("--attn-backend", type=str, default="auto", choices=["auto", "fia", "sdpa"])
     p.add_argument("--quant", type=str, default="bf16", choices=["bf16", "w8a8"])
+    p.add_argument("--attn-quant", type=str, default="bf16", choices=["bf16", "qkv_w8a8", "w8a8"], help="Attention quant mode (qkv_w8a8 = 0 extra quant launch via cross-layer fusion!)")
+    p.add_argument("--moe-grouped-min-b", type=int, default=4, help="Switch IndexedCubeGemv -> CompactGroupedCubeGemm at B >= threshold")
+    p.add_argument("--graph-unroll", type=int, default=1, help="Multi-step in-graph unroll factor (e.g. 1 or 4)")
+    p.add_argument("--no-cross-layer-fusion", action="store_true", help="Disable L3 cross-layer fusion (for A/B ablation)")
+    p.add_argument("--no-in-graph-advance", action="store_true", help="Disable in-graph step advance (for A/B ablation)")
+    p.add_argument("--spec-decode", type=str, default="off", choices=["off", "ngram"], help="Lossless Prompt-Lookup N-gram speculative decoding (B=1)")
+    p.add_argument("--spec-k", type=int, default=4)
     p.add_argument("--skip-text-demo", action="store_true")
     return p.parse_args()
 
@@ -51,6 +58,13 @@ def main() -> int:
         use_aclgraph=not args.no_aclgraph,
         attn_backend=args.attn_backend,
         quant=args.quant,
+        attn_quant=args.attn_quant,
+        moe_grouped_min_b=args.moe_grouped_min_b,
+        enable_cross_layer_fusion=not args.no_cross_layer_fusion,
+        graph_unroll=args.graph_unroll,
+        in_graph_step_advance=not args.no_in_graph_advance,
+        spec_decode=args.spec_decode,
+        spec_k=args.spec_k,
     )
     engine = SpecializedEngine(eng_cfg, ctx)
 

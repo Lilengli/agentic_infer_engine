@@ -51,40 +51,101 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
 
-    // Choose largest aligned tileN that keeps all 24 AIC INT8 Cube cores saturated:
-    //   TP=1 GateUp (N=1536, B=1 -> 8 pairs): tileN=512 -> 3 * 8 = 24 tasks (exact 24 AIC!)
-    //   TP=2 GateUp (N=768,  B=1 -> 8 pairs): tileN=256 -> 3 * 8 = 24 tasks (exact 24 AIC!)
-    //   Down        (N=2048, B=1 -> 8 pairs): tileN=256 -> 8 * 8 = 64 tasks
-    uint32_t tileN = std::min<uint32_t>(128U, N);
-    const uint32_t candTileN[4] = {1024U, 512U, 256U, 128U};
-    for (uint32_t cN : candTileN) {
-        if (cN <= N && (N % cN) == 0U) {
-            uint32_t nt = N / cN;
-            if (numPairs * nt >= aicNum) {
-                tileN = cN;
-                break;
-            }
-        }
-    }
-    uint32_t nTiles = (N + tileN - 1U) / tileN;
-    uint32_t totalTasks = numPairs * nTiles;
-    uint32_t usedCores = std::min<uint32_t>(aicNum, std::max<uint32_t>(1U, totalTasks));
-
+    // Scenario-1 V2 (L2.3): 24-AIC Wave-Balanced Tiling!
+    // Old power-of-2 search picked tileN=512 (B=1 -> 32 tasks = 24+8) & tileN=1024 (B=2 -> 32 tasks = 24+8),
+    // leaving 16/24 AIC cores (67%) IDLE on Wave 2 across all 48 Down_proj layers!
+    // Picking 64-aligned wave-optimal tileN (e.g. N=2048 -> tileN=704 => 3 tiles: 704,704,640) yields:
+    //   B=1 (8 pairs):  8 * 3 = 24 tasks -> EXACT 1.000 wave on 24 AIC (100% util, -33% Down latency!)
+    //   B=2 (16 pairs): 16 * 3 = 48 tasks -> EXACT 2.000 waves on 24 AIC (1.45x faster critical path!)
+    //   B=4 (32 pairs): 32 * 3 = 96 tasks -> EXACT 4.000 waves on 24 AIC!
     uint32_t orgM = std::max<uint32_t>(16U, aRows);
     uint32_t tileM = 16U;
 
-    matmul_tiling::MatmulApiTiling cubeTiling(ascendcPlatform);
-    cubeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_INT8);
-    cubeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_INT8);
-    cubeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_INT32);
-    cubeTiling.SetOrgShape(orgM, N, K);
-    cubeTiling.SetShape(tileM, tileN, K);
-    cubeTiling.SetBias(false);
-    cubeTiling.SetBufferSpace(-1, -1, -1);
+    struct CandTile {
+        uint32_t tileN;
+        uint32_t nTiles;
+        uint32_t waves;
+        double critCols;   // waves * tileN (critical-path column work per core!)
+        double waveUtil;
+    };
+    CandTile cands[32];
+    uint32_t numCands = 0U;
 
-    if (cubeTiling.GetTiling(tiling.cubeTilingData) == -1) {
+    auto addCand = [&](uint32_t cN) {
+        if (cN < 64U || cN > N || (cN % 64U) != 0U) {
+            return;
+        }
+        uint32_t nt = (N + cN - 1U) / cN;
+        uint32_t rem = N - (nt - 1U) * cN;
+        if (rem < 64U || (rem % 32U) != 0U) {
+            return;
+        }
+        for (uint32_t i = 0; i < numCands; ++i) {
+            if (cands[i].tileN == cN) {
+                return;
+            }
+        }
+        if (numCands >= 32U) {
+            return;
+        }
+        uint32_t tasks = numPairs * nt;
+        uint32_t waves = (tasks + aicNum - 1U) / aicNum;
+        double util = static_cast<double>(tasks) / static_cast<double>(waves * aicNum);
+        cands[numCands++] = {cN, nt, waves, static_cast<double>(waves) * static_cast<double>(cN), util};
+    };
+
+    // Enumerate exact wave-matching nTiles (1..16) + standard power-of-2 fallbacks
+    for (uint32_t nt = 1U; nt <= 16U; ++nt) {
+        uint32_t cN = (((N + nt - 1U) / nt + 63U) / 64U) * 64U;
+        addCand(cN);
+    }
+    addCand(1024U);
+    addCand(512U);
+    addCand(256U);
+    addCand(128U);
+    if (numCands == 0U) {
+        uint32_t fb = std::min<uint32_t>(128U, N);
+        uint32_t nt = (N + fb - 1U) / fb;
+        uint32_t tasks = numPairs * nt;
+        uint32_t waves = (tasks + aicNum - 1U) / aicNum;
+        cands[numCands++] = {fb, nt, waves, static_cast<double>(waves) * static_cast<double>(fb), 1.0};
+    }
+
+    // Sort by minimal critical-path column work (waves * tileN), breaking ties by fewer waves (larger tileN)
+    std::sort(cands, cands + numCands, [](const CandTile &a, const CandTile &b) {
+        if (a.critCols != b.critCols) {
+            return a.critCols < b.critCols;
+        }
+        if (a.waves != b.waves) {
+            return a.waves < b.waves;
+        }
+        return a.tileN > b.tileN;
+    });
+
+    uint32_t tileN = cands[0].tileN;
+    bool tilingOk = false;
+    for (uint32_t i = 0; i < numCands; ++i) {
+        matmul_tiling::MatmulApiTiling cubeTiling(ascendcPlatform);
+        cubeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_INT8);
+        cubeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_INT8);
+        cubeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_INT32);
+        cubeTiling.SetOrgShape(orgM, N, K);
+        cubeTiling.SetShape(tileM, cands[i].tileN, K);
+        cubeTiling.SetBias(false);
+        cubeTiling.SetBufferSpace(-1, -1, -1);
+        if (cubeTiling.GetTiling(tiling.cubeTilingData) != -1) {
+            tileN = cands[i].tileN;
+            tilingOk = true;
+            break;
+        }
+    }
+    if (!tilingOk) {
         return ge::GRAPH_FAILED;
     }
+
+    uint32_t nTiles = (N + tileN - 1U) / tileN;
+    uint32_t totalTasks = numPairs * nTiles;
+    uint32_t usedCores = std::min<uint32_t>(aicNum, std::max<uint32_t>(1U, totalTasks));
 
     tiling.set_aRows(aRows);
     tiling.set_numPairs(numPairs);

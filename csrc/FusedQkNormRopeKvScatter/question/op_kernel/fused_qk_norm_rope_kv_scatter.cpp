@@ -59,18 +59,20 @@ extern "C" __global__ __aicore__ void fused_qk_norm_rope_kv_scatter(
     // UB buffers (tiny footprint: ~6 KB total for D=128 -> zero UB pressure!)
     TPipe pipe;
     uint32_t alignD = ((D + 15U) / 16U) * 16U;
-    TBuf<TPosition::VECCALC> posBuf, xBfBuf, wBfBuf, cosBfBuf, sinBfBuf, outBfBuf;
-    TBuf<TPosition::VECCALC> xF32Buf, wF32Buf, cosF32Buf, sinF32Buf, outF32Buf, tmp1Buf, tmp2Buf, workBuf;
+    TBuf<TPosition::VECCALC> posBuf, xBfBuf, qwBfBuf, kwBfBuf, cosBfBuf, sinBfBuf, outBfBuf;
+    TBuf<TPosition::VECCALC> xF32Buf, qwF32Buf, kwF32Buf, cosF32Buf, sinF32Buf, outF32Buf, tmp1Buf, tmp2Buf, workBuf;
 
     pipe.InitBuffer(posBuf, 64);
     pipe.InitBuffer(xBfBuf, alignD * sizeof(bfloat16_t));
-    pipe.InitBuffer(wBfBuf, alignD * sizeof(bfloat16_t));
+    pipe.InitBuffer(qwBfBuf, alignD * sizeof(bfloat16_t));
+    pipe.InitBuffer(kwBfBuf, alignD * sizeof(bfloat16_t));
     pipe.InitBuffer(cosBfBuf, alignD * sizeof(bfloat16_t));
     pipe.InitBuffer(sinBfBuf, alignD * sizeof(bfloat16_t));
     pipe.InitBuffer(outBfBuf, alignD * sizeof(bfloat16_t));
 
     pipe.InitBuffer(xF32Buf, alignD * sizeof(float));
-    pipe.InitBuffer(wF32Buf, alignD * sizeof(float));
+    pipe.InitBuffer(qwF32Buf, alignD * sizeof(float));
+    pipe.InitBuffer(kwF32Buf, alignD * sizeof(float));
     pipe.InitBuffer(cosF32Buf, alignD * sizeof(float));
     pipe.InitBuffer(sinF32Buf, alignD * sizeof(float));
     pipe.InitBuffer(outF32Buf, alignD * sizeof(float));
@@ -80,13 +82,15 @@ extern "C" __global__ __aicore__ void fused_qk_norm_rope_kv_scatter(
 
     LocalTensor<int64_t> posUb = posBuf.Get<int64_t>();
     LocalTensor<bfloat16_t> xBf = xBfBuf.Get<bfloat16_t>();
-    LocalTensor<bfloat16_t> wBf = wBfBuf.Get<bfloat16_t>();
+    LocalTensor<bfloat16_t> qwBf = qwBfBuf.Get<bfloat16_t>();
+    LocalTensor<bfloat16_t> kwBf = kwBfBuf.Get<bfloat16_t>();
     LocalTensor<bfloat16_t> cosBf = cosBfBuf.Get<bfloat16_t>();
     LocalTensor<bfloat16_t> sinBf = sinBfBuf.Get<bfloat16_t>();
     LocalTensor<bfloat16_t> outBf = outBfBuf.Get<bfloat16_t>();
 
     LocalTensor<float> xF32 = xF32Buf.Get<float>();
-    LocalTensor<float> wF32 = wF32Buf.Get<float>();
+    LocalTensor<float> qwF32 = qwF32Buf.Get<float>();
+    LocalTensor<float> kwF32 = kwF32Buf.Get<float>();
     LocalTensor<float> cosF32 = cosF32Buf.Get<float>();
     LocalTensor<float> sinF32 = sinF32Buf.Get<float>();
     LocalTensor<float> outF32 = outF32Buf.Get<float>();
@@ -119,14 +123,18 @@ extern "C" __global__ __aicore__ void fused_qk_norm_rope_kv_scatter(
     SetFlag<HardEvent::S_MTE2>(evSMte2);
     WaitFlag<HardEvent::S_MTE2>(evSMte2);
 
-    // 2. Load cos[pos, 0:D] and sin[pos, 0:D] ONCE per core and keep in FP32 UB
+    // 2. Hoist cos[pos], sin[pos], q_weight, k_weight ONCE per core into FP32 UB (0 redundant GM loads!)
     uint64_t ropeOff = static_cast<uint64_t>(pos) * D;
     DataCopy(cosBf, cosGm[ropeOff], D);
     DataCopy(sinBf, sinGm[ropeOff], D);
+    DataCopy(qwBf, qwGm, D);
+    DataCopy(kwBf, kwGm, D);
     SetFlag<HardEvent::MTE2_V>(evMte2V);
     WaitFlag<HardEvent::MTE2_V>(evMte2V);
     Cast(cosF32, cosBf, RoundMode::CAST_NONE, D);
     Cast(sinF32, sinBf, RoundMode::CAST_NONE, D);
+    Cast(qwF32, qwBf, RoundMode::CAST_NONE, D);
+    Cast(kwF32, kwBf, RoundMode::CAST_NONE, D);
     PipeBarrier<PIPE_V>();
 
     // 3. Process assigned head tasks in parallel across AIV cores
@@ -138,17 +146,11 @@ extern "C" __global__ __aicore__ void fused_qk_norm_rope_kv_scatter(
         if (h < qHeads + kvHeads) {
             bool isQ = (h < qHeads);
             DataCopy(xBf, qkvGm[qkvOff], D);
-            if (isQ) {
-                DataCopy(wBf, qwGm, D);
-            } else {
-                DataCopy(wBf, kwGm, D);
-            }
             SetFlag<HardEvent::MTE2_V>(evMte2V);
             WaitFlag<HardEvent::MTE2_V>(evMte2V);
 
-            // RMSNorm in FP32
+            // RMSNorm in FP32 using UB-hoisted qwF32 / kwF32
             Cast(xF32, xBf, RoundMode::CAST_NONE, D);
-            Cast(wF32, wBf, RoundMode::CAST_NONE, D);
             PipeBarrier<PIPE_V>();
 
             Mul(tmp1, xF32, xF32, D);
@@ -161,7 +163,11 @@ extern "C" __global__ __aicore__ void fused_qk_norm_rope_kv_scatter(
 
             Muls(xF32, xF32, invRms, D);
             PipeBarrier<PIPE_V>();
-            Mul(xF32, xF32, wF32, D);
+            if (isQ) {
+                Mul(xF32, xF32, qwF32, D);
+            } else {
+                Mul(xF32, xF32, kwF32, D);
+            }
             PipeBarrier<PIPE_V>();
 
             // NeoX RoPE in FP32:

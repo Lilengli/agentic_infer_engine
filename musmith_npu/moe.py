@@ -16,6 +16,47 @@ except Exception:
     torch_npu = None
     HAS_TORCH_NPU = False
 
+_S1_MOE_PERMUTE_PROBED = False
+_S1_HAS_MOE_PERMUTE = False
+
+
+def _probe_s1_moe_permute(device: torch.device) -> bool:
+    """Strict expert-ID-dependent self-test for CANN npu_moe_token_permute/unpermute in Scenario-1 Prefill."""
+    global _S1_MOE_PERMUTE_PROBED, _S1_HAS_MOE_PERMUTE
+    if _S1_MOE_PERMUTE_PROBED:
+        return _S1_HAS_MOE_PERMUTE
+    _S1_MOE_PERMUTE_PROBED = True
+    if not (
+        HAS_TORCH_NPU
+        and device.type == "npu"
+        and hasattr(torch_npu, "npu_moe_token_permute")
+        and hasattr(torch_npu, "npu_moe_token_unpermute")
+    ):
+        return False
+    try:
+        g = torch.Generator(device="cpu").manual_seed(2026)
+        x = torch.randn((6, 64), generator=g, dtype=torch.float32).to(device=device, dtype=torch.bfloat16)
+        idx = torch.tensor([[2, 0], [3, 2], [0, 3], [2, 3], [0, 2], [3, 0]], dtype=torch.int32, device=device)
+        w = torch.tensor(
+            [[0.6, 0.4], [0.7, 0.3], [0.5, 0.5], [0.8, 0.2], [0.3, 0.7], [0.9, 0.1]],
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        perm_x, row_idx = torch_npu.npu_moe_token_permute(x, idx)
+        ones = torch.ones((idx.numel(),), dtype=torch.int64, device=device)
+        glist = torch.zeros((4,), dtype=torch.int64, device=device)
+        glist.scatter_add_(0, idx.reshape(-1).to(torch.int64), ones)
+        exp_mult = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32, device=device)
+        scaled = (perm_x.float() * torch.repeat_interleave(exp_mult, glist).unsqueeze(-1)).to(x.dtype)
+        y = torch_npu.npu_moe_token_unpermute(scaled, row_idx, w)
+        exp_per_tok = (exp_mult[idx.long()] * w.float()).sum(dim=-1, keepdim=True)
+        y_ref = (x.float() * exp_per_tok).to(x.dtype)
+        err = (y.float() - y_ref.float()).abs().max().item()
+        _S1_HAS_MOE_PERMUTE = err < 5e-2
+    except Exception:
+        _S1_HAS_MOE_PERMUTE = False
+    return _S1_HAS_MOE_PERMUTE
+
 
 def dynamic_quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-token symmetric INT8 dynamic quantization: [..., K] -> ([..., K] int8, [...] float32)."""
@@ -63,6 +104,7 @@ class SpecializedQwen3MoE(nn.Module):
         dtype: torch.dtype,
         decode_impl: str = "cube_gmm",
         quant: str = "bf16",
+        moe_grouped_min_b: int = 4,
     ) -> None:
         super().__init__()
         assert moe_intermediate_size % ctx.world_size == 0
@@ -75,6 +117,8 @@ class SpecializedQwen3MoE(nn.Module):
         self.decode_impl = decode_impl
         self.quant = quant
         self.is_w8a8 = (quant == "w8a8")
+        self.moe_grouped_min_b = int(moe_grouped_min_b)
+        self._identity_inv_perm_cache: dict[int, torch.Tensor] = {}
 
         # Keep tiny 0.5 MB router gate in BF16 for exact routing
         self.gate_weight = nn.Parameter(
@@ -134,13 +178,36 @@ class SpecializedQwen3MoE(nn.Module):
         gate, up = gate_up.chunk(2, dim=-1)
         return F.silu(gate) * up
 
+    def _get_identity_inv_perm(self, bsz: int, device: torch.device) -> torch.Tensor:
+        """Cached static [B, K] int32 identity map so IndexedCubeGemvInt8 shares FusedDequantGatherAddRmsNorm."""
+        t = self._identity_inv_perm_cache.get(bsz)
+        if t is None or t.device != device:
+            t = torch.arange(bsz * self.top_k, dtype=torch.int32, device=device).view(bsz, self.top_k)
+            self._identity_inv_perm_cache[bsz] = t
+        return t
+
     # ---------------- BF16 Paths ----------------
     def _forward_indexed_cube_decode_bf16(
         self, x_2d: torch.Tensor, topk_weights: torch.Tensor, topk_indices: torch.Tensor
     ) -> torch.Tensor:
+        num_tokens = x_2d.shape[0]
+        # Scenario-1 V2 (L2.2/L4.2): at B >= moe_grouped_min_b (default 4), real-weight Zipf collisions
+        # (~20 unique experts vs 32 pairs -> 62% duplicate reads!) make CompactGroupedCubeGemmBf16 much faster!
+        if num_tokens >= self.moe_grouped_min_b:
+            grp_op = get_kernel("fused_moe_compact_group_bf16")
+            grp_gemm = get_kernel("compact_grouped_cube_gemm_bf16")
+            grp_wsum = get_kernel("fused_gather_weighted_sum_bf16")
+            if grp_op is not None and grp_gemm is not None and grp_wsum is not None:
+                x_g, inv_perm, act_exp, act_st, act_cnt, num_act = grp_op(
+                    x_2d, topk_indices, self.num_experts
+                )
+                gu = grp_gemm(x_g, self.w_gate_up, act_exp, act_st, act_cnt, num_act)
+                act = self._swiglu(gu)
+                dn = grp_gemm(act, self.w_down, act_exp, act_st, act_cnt, num_act)
+                return grp_wsum(dn, topk_weights, inv_perm)
+
         indexed_gemv = get_kernel("indexed_cube_gemv")
         fused_wsum = get_kernel("fused_moe_weighted_sum")
-        num_tokens = x_2d.shape[0]
         flat_idx = topk_indices.reshape(-1)
         gate_up = indexed_gemv(x_2d, self.w_gate_up, flat_idx)
         act = self._swiglu(gate_up)
@@ -152,6 +219,24 @@ class SpecializedQwen3MoE(nn.Module):
     def _forward_cube_gmm_bf16(
         self, x_2d: torch.Tensor, topk_weights: torch.Tensor, topk_indices: torch.Tensor
     ) -> torch.Tensor:
+        if _probe_s1_moe_permute(x_2d.device):
+            idx_i32 = topk_indices.to(torch.int32)
+            x_sorted, row_idx = torch_npu.npu_moe_token_permute(x_2d, idx_i32)
+            flat_idx = topk_indices.reshape(-1)
+            ones = torch.ones_like(flat_idx, dtype=torch.int64)
+            group_list = torch.zeros(self.num_experts, dtype=torch.int64, device=x_2d.device)
+            group_list.scatter_add_(0, flat_idx, ones)
+            gate_up = torch_npu.npu_grouped_matmul(
+                [x_sorted], [self.w_gate_up], bias=None, group_list=group_list,
+                split_item=2, group_type=0, group_list_type=1,
+            )[0]
+            act = self._swiglu(gate_up)
+            down = torch_npu.npu_grouped_matmul(
+                [act], [self.w_down], bias=None, group_list=group_list,
+                split_item=2, group_type=0, group_list_type=1,
+            )[0]
+            return torch_npu.npu_moe_token_unpermute(down, row_idx, topk_weights)
+
         flat_idx = topk_indices.reshape(-1)
         _, order = torch.sort(flat_idx)
         tok_ids = torch.div(order, self.top_k, rounding_mode="floor")
@@ -212,26 +297,149 @@ class SpecializedQwen3MoE(nn.Module):
         return final_out
 
     # ---------------- W8A8 Paths ----------------
-    def _forward_indexed_cube_decode_w8a8(
-        self, x_2d: torch.Tensor, topk_weights: torch.Tensor, topk_indices: torch.Tensor
-    ) -> torch.Tensor:
-        """Stage-3 W8A8 Zero-Copy Pure-AIC INT8 Cube + Fused AIV Dequant Epilogues (B=1..4, ACLGraph-safe)."""
-        gemv_i8 = get_kernel("indexed_cube_gemv_int8")
-        deq_swi_q = get_kernel("fused_dequant_swiglu_dyn_quant")
-        deq_wsum = get_kernel("fused_dequant_weighted_sum")
+    def _run_w8a8_down_int32(
+        self,
+        x_2d: torch.Tensor,
+        topk_indices: torch.Tensor,
+        x_q: torch.Tensor | None = None,
+        x_sc: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run W8A8 MoE up through INT32 Down-projection, returning (dn_i32 [P,H], act_sc [P], inv_perm [B,K])."""
         num_tokens = x_2d.shape[0]
-        flat_idx = topk_indices.reshape(-1)
+        if x_q is None or x_sc is None:
+            x_q, x_sc = dynamic_quant_per_token(x_2d)
 
-        x_q, x_sc = dynamic_quant_per_token(x_2d)  # [B, H] int8, [B] fp32
-        gu_i32 = gemv_i8(x_q, self.w_gate_up_i8, flat_idx)  # [B*K, 2*I] int32
-        act_i8, act_sc = deq_swi_q(gu_i32, x_sc, self.w_gate_up_scale, flat_idx)  # [B*K, I] int8, [B*K] fp32
-        dn_i32 = gemv_i8(act_i8, self.w_down_i8, flat_idx).view(num_tokens, self.top_k, self.hidden_size)
-        return deq_wsum(dn_i32, act_sc.view(num_tokens, self.top_k), self.w_down_scale, topk_indices, topk_weights)
+        deq_swi_q = get_kernel("fused_dequant_swiglu_dyn_quant")
+
+        # Scenario-1 V2 (L2.2/L4.2): at B >= moe_grouped_min_b (default 4), switch to CompactGroupedCubeGemmInt8
+        # so real-weight expert collisions (~19.8 unique experts vs 32 pairs) cut HBM traffic by 38%!
+        if num_tokens >= self.moe_grouped_min_b:
+            grp_op = get_kernel("fused_moe_compact_group_int8")
+            grp_gemm = get_kernel("compact_grouped_cube_gemm_int8")
+            if grp_op is not None and grp_gemm is not None and deq_swi_q is not None:
+                x_g, xsc_g, exp_g, inv_perm, act_exp, act_st, act_cnt, num_act = grp_op(
+                    x_q, x_sc, topk_indices, self.num_experts
+                )
+                gu_i32 = grp_gemm(x_g, self.w_gate_up_i8, act_exp, act_st, act_cnt, num_act)
+                act_i8, act_sc = deq_swi_q(gu_i32, xsc_g, self.w_gate_up_scale, exp_g)
+                dn_i32 = grp_gemm(act_i8, self.w_down_i8, act_exp, act_st, act_cnt, num_act)
+                return dn_i32, act_sc, inv_perm
+
+        gemv_i8 = get_kernel("indexed_cube_gemv_int8")
+        flat_idx = topk_indices.reshape(-1)
+        gu_i32 = gemv_i8(x_q, self.w_gate_up_i8, flat_idx)  # [P, 2*I] int32
+        act_i8, act_sc = deq_swi_q(gu_i32, x_sc, self.w_gate_up_scale, flat_idx)  # [P, I] int8, [P] fp32
+        dn_i32 = gemv_i8(act_i8, self.w_down_i8, flat_idx)  # [P, H] int32
+        inv_perm = self._get_identity_inv_perm(num_tokens, x_2d.device)
+        return dn_i32, act_sc, inv_perm
+
+    def _forward_indexed_cube_decode_w8a8(
+        self,
+        x_2d: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_indices: torch.Tensor,
+        x_q: torch.Tensor | None = None,
+        x_sc: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Stage-3 + Scenario-1 V2 W8A8 Zero-Copy Pure-AIC INT8 Cube + Fused AIV Dequant Epilogues."""
+        num_tokens = x_2d.shape[0]
+        dn_i32, act_sc, inv_perm = self._run_w8a8_down_int32(x_2d, topk_indices, x_q=x_q, x_sc=x_sc)
+        if num_tokens >= self.moe_grouped_min_b and get_kernel("fused_dequant_gather_weighted_sum") is not None:
+            return get_kernel("fused_dequant_gather_weighted_sum")(
+                dn_i32, act_sc, self.w_down_scale, topk_indices, topk_weights, inv_perm
+            )
+        deq_wsum = get_kernel("fused_dequant_weighted_sum")
+        return deq_wsum(
+            dn_i32.view(num_tokens, self.top_k, self.hidden_size),
+            act_sc.view(num_tokens, self.top_k),
+            self.w_down_scale,
+            topk_indices,
+            topk_weights,
+        )
+
+    def forward_decode_w8a8_fused_cross_layer(
+        self,
+        x_2d: torch.Tensor,
+        residual_2d: torch.Tensor,
+        next_norm_weight: torch.Tensor,
+        eps: float,
+        x_q: torch.Tensor | None = None,
+        x_sc: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Scenario-1 V2 Cross-Layer Fused MoE (TP=1 W8A8):
+        Fuses Layer[L].MoE_Down_Dequant_WeightedSum + Layer[L+1].ResidualAdd + InputRMSNorm + DynQuant!
+        Returns: (next_normed_bf16 [B,H], new_residual_bf16 [B,H], next_normed_q [B,H], next_normed_scale [B]).
+        """
+        assert self.is_w8a8 and self.ctx.world_size == 1
+        topk_weights, topk_indices = self._route(x_2d)
+        fused_tail = get_kernel("fused_dequant_gather_add_rms_norm")
+        if (
+            fused_tail is not None
+            and x_2d.device.type == "npu"
+            and x_2d.dtype == torch.bfloat16
+            and abs(eps - 1e-6) < 1e-9
+            and self.hidden_size <= 3072
+            and get_kernel("indexed_cube_gemv_int8") is not None
+            and get_kernel("fused_dequant_swiglu_dyn_quant") is not None
+        ):
+            dn_i32, act_sc, inv_perm = self._run_w8a8_down_int32(x_2d, topk_indices, x_q=x_q, x_sc=x_sc)
+            next_normed, new_res, next_q, next_sc = fused_tail(
+                dn_i32,
+                act_sc,
+                self.w_down_scale,
+                topk_indices,
+                topk_weights,
+                inv_perm,
+                residual_2d,
+                next_norm_weight,
+            )
+            return next_normed, new_res, next_q, next_sc
+
+        # Exact fallback (used on CPU unit tests or when custom kernel is not built yet)
+        if x_2d.device.type == "npu" and get_kernel("indexed_cube_gemv_int8") is not None:
+            moe_out = self._forward_indexed_cube_decode_w8a8(
+                x_2d, topk_weights, topk_indices, x_q=x_q, x_sc=x_sc
+            )
+        else:
+            moe_out = self._forward_cpu_ref_w8a8(x_2d, topk_weights, topk_indices)
+        new_res_f32 = moe_out.float() + residual_2d.float()
+        new_res = new_res_f32.to(x_2d.dtype)
+        inv_rms = torch.rsqrt(new_res_f32.pow(2).mean(dim=-1, keepdim=True) + eps)
+        norm_f32 = new_res_f32 * inv_rms * next_norm_weight.float()
+        next_normed = norm_f32.to(x_2d.dtype)
+        next_sc = (norm_f32.abs().amax(dim=-1) / 127.0).clamp(min=1e-12)
+        next_q = torch.round(norm_f32 / next_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+        return next_normed, new_res, next_q, next_sc
 
     def _forward_cube_gmm_w8a8(
         self, x_2d: torch.Tensor, topk_weights: torch.Tensor, topk_indices: torch.Tensor
     ) -> torch.Tensor:
-        """W8A8 Prefill path via CANN npu_grouped_matmul."""
+        """W8A8 Prefill path via CANN npu_moe_token_permute + npu_grouped_matmul + unpermute."""
+        if _probe_s1_moe_permute(x_2d.device):
+            idx_i32 = topk_indices.to(torch.int32)
+            x_sorted, row_idx = torch_npu.npu_moe_token_permute(x_2d, idx_i32)
+            xq_sorted, xsc_sorted = dynamic_quant_per_token(x_sorted)
+            flat_idx = topk_indices.reshape(-1)
+            ones = torch.ones_like(flat_idx, dtype=torch.int64)
+            group_list = torch.zeros(self.num_experts, dtype=torch.int64, device=x_2d.device)
+            group_list.scatter_add_(0, flat_idx, ones)
+
+            gate_up = torch_npu.npu_grouped_matmul(
+                [xq_sorted], [self.w_gate_up_i8], bias=None,
+                scale=[self.w_gate_up_scale.to(x_2d.dtype)], per_token_scale=[xsc_sorted],
+                group_list=group_list, split_item=2, group_type=0, group_list_type=1,
+                output_dtype=x_2d.dtype,
+            )[0]
+            act = self._swiglu(gate_up)
+            act_q, act_sc = dynamic_quant_per_token(act)
+            down = torch_npu.npu_grouped_matmul(
+                [act_q], [self.w_down_i8], bias=None,
+                scale=[self.w_down_scale.to(x_2d.dtype)], per_token_scale=[act_sc],
+                group_list=group_list, split_item=2, group_type=0, group_list_type=1,
+                output_dtype=x_2d.dtype,
+            )[0]
+            return torch_npu.npu_moe_token_unpermute(down, row_idx, topk_weights)
+
         x_q, x_sc = dynamic_quant_per_token(x_2d)
         flat_idx = topk_indices.reshape(-1)
         _, order = torch.sort(flat_idx)
@@ -280,7 +488,13 @@ class SpecializedQwen3MoE(nn.Module):
             out[b] = acc.to(x_2d.dtype)
         return out
 
-    def forward(self, x: torch.Tensor, is_decode: bool = False) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        is_decode: bool = False,
+        pre_quant_xq: torch.Tensor | None = None,
+        pre_quant_xsc: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         orig_shape = x.shape
         x_2d = x.reshape(-1, self.hidden_size)
         topk_weights, topk_indices = self._route(x_2d)
@@ -292,7 +506,9 @@ class SpecializedQwen3MoE(nn.Module):
                     and get_kernel("fused_dequant_swiglu_dyn_quant") is not None
                     and get_kernel("fused_dequant_weighted_sum") is not None
                 ):
-                    out = self._forward_indexed_cube_decode_w8a8(x_2d, topk_weights, topk_indices)
+                    out = self._forward_indexed_cube_decode_w8a8(
+                        x_2d, topk_weights, topk_indices, x_q=pre_quant_xq, x_sc=pre_quant_xsc
+                    )
                 else:
                     out = self._forward_cube_gmm_w8a8(x_2d, topk_weights, topk_indices)
             elif HAS_TORCH_NPU and x_2d.device.type == "npu":

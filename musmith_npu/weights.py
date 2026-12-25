@@ -91,6 +91,9 @@ def load_qwen3_moe_weights(
     tp = ctx.world_size
     dev = ctx.device
     is_w8a8 = (quant == "w8a8")
+    attn_quant = getattr(model, "attn_quant", "bf16") if is_w8a8 else "bf16"
+    is_qkv_w8a8 = attn_quant in ("qkv_w8a8", "w8a8")
+    is_o_w8a8 = attn_quant == "w8a8"
 
     # 1. Embeddings & Final Norm & Vocab-Sharded LM Head
     emb = reader.get_tensor("model.embed_tokens.weight").to(dtype=dtype, device=dev)
@@ -142,19 +145,39 @@ def load_qwen3_moe_weights(
                 w = w.float() * sc
             return w
 
-        wq = _load_row_bf16(f"{prefix}.self_attn.q_proj", q_s, q_e)
-        wk = _load_row_bf16(f"{prefix}.self_attn.k_proj", kv_s, kv_e)
-        wv = _load_row_bf16(f"{prefix}.self_attn.v_proj", kv_s, kv_e)
-        wqkv_nk = torch.cat([wq, wk, wv], dim=0)
+        def _load_row_i8(base_key: str, s: int, e: int) -> tuple[torch.Tensor, torch.Tensor]:
+            w = reader.get_row_slice(f"{base_key}.weight", s, e)
+            if w.dtype == torch.int8 and reader.has(f"{base_key}.weight_scale"):
+                sc = reader.get_row_slice(f"{base_key}.weight_scale", s, e).float().reshape(-1)
+                return w.transpose(0, 1).contiguous(), sc.contiguous()
+            return _quantize_nk_to_kn_int8(w)
 
-        # O proj (col-sharded): [hidden_size, q_local]
-        wo_nk = _load_col_bf16(f"{prefix}.self_attn.o_proj", q_s, q_e)
+        def _load_col_i8(base_key: str, s: int, e: int) -> tuple[torch.Tensor, torch.Tensor]:
+            w = reader.get_col_slice(f"{base_key}.weight", s, e)
+            if w.dtype == torch.int8 and reader.has(f"{base_key}.weight_scale"):
+                sc = reader.get_tensor(f"{base_key}.weight_scale").float().reshape(-1)
+                return w.transpose(0, 1).contiguous(), sc.contiguous()
+            return _quantize_nk_to_kn_int8(w)
 
-        # Keep tiny Attention QKV/O projections (~1.8 GB total) in BF16:
-        # Microbench on 910B2C proved BF16 F.linear beats W8A8 dyn_quant+quant_matmul at B=1..4,
-        # while quantizing the 128 MoE experts (95%+ of model weights!) cuts HBM by ~29 GB!
-        layer.wqkv.copy_(wqkv_nk.to(dtype=dtype, device=dev))
-        layer.wo.copy_(wo_nk.to(dtype=dtype, device=dev))
+        if is_qkv_w8a8:
+            q_i8, q_sc = _load_row_i8(f"{prefix}.self_attn.q_proj", q_s, q_e)
+            k_i8, k_sc = _load_row_i8(f"{prefix}.self_attn.k_proj", kv_s, kv_e)
+            v_i8, v_sc = _load_row_i8(f"{prefix}.self_attn.v_proj", kv_s, kv_e)
+            layer.wqkv_i8.copy_(torch.cat([q_i8, k_i8, v_i8], dim=1).contiguous().to(device=dev))
+            layer.wqkv_scale.copy_(torch.cat([q_sc, k_sc, v_sc], dim=0).contiguous().to(device=dev))
+        else:
+            wq = _load_row_bf16(f"{prefix}.self_attn.q_proj", q_s, q_e)
+            wk = _load_row_bf16(f"{prefix}.self_attn.k_proj", kv_s, kv_e)
+            wv = _load_row_bf16(f"{prefix}.self_attn.v_proj", kv_s, kv_e)
+            layer.wqkv.copy_(torch.cat([wq, wk, wv], dim=0).to(dtype=dtype, device=dev))
+
+        if is_o_w8a8:
+            wo_i8, wo_sc = _load_col_i8(f"{prefix}.self_attn.o_proj", q_s, q_e)
+            layer.wo_i8.copy_(wo_i8.to(device=dev))
+            layer.wo_scale.copy_(wo_sc.to(device=dev))
+        else:
+            wo_nk = _load_col_bf16(f"{prefix}.self_attn.o_proj", q_s, q_e)
+            layer.wo.copy_(wo_nk.to(dtype=dtype, device=dev))
 
         # Qwen3 per-head Q/K RMSNorm weights: [head_dim]
         layer.q_norm_weight.copy_(

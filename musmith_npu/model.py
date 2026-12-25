@@ -33,6 +33,8 @@ class Qwen3MoELayer(nn.Module):
         attn_backend: str = "auto",
         moe_decode_impl: str = "cube_gmm",
         quant: str = "bf16",
+        attn_quant: str = "bf16",
+        moe_grouped_min_b: int = 4,
     ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
@@ -41,6 +43,9 @@ class Qwen3MoELayer(nn.Module):
         self.attn_backend = attn_backend
         self.quant = quant
         self.is_w8a8 = (quant == "w8a8")
+        self.attn_quant = attn_quant if self.is_w8a8 else "bf16"
+        self.is_qkv_w8a8 = self.attn_quant in ("qkv_w8a8", "w8a8")
+        self.is_o_w8a8 = self.attn_quant == "w8a8"
 
         tp = ctx.world_size
         assert cfg.num_attention_heads % tp == 0
@@ -62,19 +67,32 @@ class Qwen3MoELayer(nn.Module):
             torch.empty(cfg.hidden_size, dtype=dtype, device=dev), requires_grad=False
         )
 
-        # Keep tiny Attention QKV & O projections in BF16 (faster than W8A8 at B=1..4 on 910B2C!)
-        self.wqkv = nn.Parameter(
-            torch.empty(
-                (self.q_local_dim + 2 * self.kv_local_dim, cfg.hidden_size),
-                dtype=dtype,
-                device=dev,
-            ),
-            requires_grad=False,
-        )
-        self.wo = nn.Parameter(
-            torch.empty((cfg.hidden_size, self.q_local_dim), dtype=dtype, device=dev),
-            requires_grad=False,
-        )
+        # Attention QKV & O projections (bf16 | qkv_w8a8 [0-extra-quant!] | w8a8)
+        qkv_out_dim = self.q_local_dim + 2 * self.kv_local_dim
+        if self.is_qkv_w8a8:
+            self.register_buffer(
+                "wqkv_i8", torch.empty((cfg.hidden_size, qkv_out_dim), dtype=torch.int8, device=dev)
+            )
+            self.register_buffer(
+                "wqkv_scale", torch.empty((qkv_out_dim,), dtype=torch.float32, device=dev)
+            )
+        else:
+            self.wqkv = nn.Parameter(
+                torch.empty((qkv_out_dim, cfg.hidden_size), dtype=dtype, device=dev),
+                requires_grad=False,
+            )
+        if self.is_o_w8a8:
+            self.register_buffer(
+                "wo_i8", torch.empty((self.q_local_dim, cfg.hidden_size), dtype=torch.int8, device=dev)
+            )
+            self.register_buffer(
+                "wo_scale", torch.empty((cfg.hidden_size,), dtype=torch.float32, device=dev)
+            )
+        else:
+            self.wo = nn.Parameter(
+                torch.empty((cfg.hidden_size, self.q_local_dim), dtype=dtype, device=dev),
+                requires_grad=False,
+            )
 
         # Qwen3 per-head Q/K RMSNorm
         self.q_norm_weight = nn.Parameter(
@@ -95,12 +113,27 @@ class Qwen3MoELayer(nn.Module):
             dtype=dtype,
             decode_impl=moe_decode_impl,
             quant=quant,
+            moe_grouped_min_b=moe_grouped_min_b,
         )
 
-    def _proj_qkv(self, x: torch.Tensor) -> torch.Tensor:
+    def _proj_qkv(
+        self,
+        x: torch.Tensor,
+        x_q: Optional[torch.Tensor] = None,
+        x_sc: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if self.is_qkv_w8a8:
+            if x_q is None or x_sc is None:
+                x_q, x_sc = dynamic_quant_per_token(x)
+            return quant_linear(x_q, x_sc, self.wqkv_i8, self.wqkv_scale, x.dtype).view(
+                *x.shape[:-1], -1
+            )
         return F.linear(x, self.wqkv)
 
     def _proj_o(self, x: torch.Tensor) -> torch.Tensor:
+        if self.is_o_w8a8:
+            x_q, x_sc = dynamic_quant_per_token(x)
+            return quant_linear(x_q, x_sc, self.wo_i8, self.wo_scale, x.dtype)
         return F.linear(x, self.wo)
 
     def forward_prefill(
@@ -218,12 +251,138 @@ class Qwen3MoELayer(nn.Module):
         attn_out = self._proj_o(attn_out)
         attn_out = all_reduce_sum(attn_out, self.ctx)
 
-        # 5. Fused Add + Post-Attn RMSNorm + Zero-Skip Compact MoE
-        normed_moe, residual = fused_add_rms_norm(
-            attn_out, residual, self.post_attention_layernorm_weight, self.eps
-        )
-        moe_out = self.moe(normed_moe, is_decode=True)
+        # 5. Fused Add + Post-Attn RMSNorm (+ DynQuant if W8A8!) + Zero-Skip Compact MoE
+        fused_norm_dq = get_kernel("fused_add_rms_norm_dyn_quant") if self.is_w8a8 else None
+        if (
+            fused_norm_dq is not None
+            and residual is not None
+            and attn_out.device.type == "npu"
+            and attn_out.dtype == torch.bfloat16
+            and abs(self.eps - 1e-6) < 1e-9
+            and self.cfg.hidden_size <= 4096
+        ):
+            normed_2d, res_2d, moe_xq, moe_xsc = fused_norm_dq(
+                attn_out.view(bsz, -1),
+                residual.view(bsz, -1),
+                self.post_attention_layernorm_weight,
+            )
+            residual = res_2d.view(bsz, 1, -1)
+            moe_out = self.moe(
+                normed_2d.view(bsz, 1, -1),
+                is_decode=True,
+                pre_quant_xq=moe_xq,
+                pre_quant_xsc=moe_xsc,
+            )
+        else:
+            normed_moe, residual = fused_add_rms_norm(
+                attn_out, residual, self.post_attention_layernorm_weight, self.eps
+            )
+            moe_out = self.moe(normed_moe, is_decode=True)
         return moe_out, residual
+
+    def forward_decode_cross_layer_w8a8(
+        self,
+        normed_in: torch.Tensor,
+        residual: torch.Tensor,
+        normed_q: Optional[torch.Tensor],
+        normed_scale: Optional[torch.Tensor],
+        next_norm_weight: torch.Tensor,
+        cos: Optional[torch.Tensor],
+        sin: Optional[torch.Tensor],
+        cos_table: torch.Tensor,
+        sin_table: torch.Tensor,
+        kv_cache: StaticKVCache,
+        pos_index: torch.Tensor,
+        kv_bool_mask_static: torch.Tensor,
+        kv_mask_static: torch.Tensor,
+        kv_window: Optional[int] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Scenario-1 V2 Cross-Layer Fused Decode Layer (TP=1 W8A8):
+        Receives pre-normalized (normed_in, residual, normed_q, normed_scale) from Layer[L-1]
+        and fuses Layer[L].MoE_Tail + Layer[L+1].ResidualAdd + InputRMSNorm + DynQuant!
+        Eliminates 96 kernel launches per token across all 48 layers!
+        """
+        bsz = normed_in.shape[0]
+
+        # 1. Fused QKV projection (zero extra quant kernel when attn_quant='w8a8'!)
+        qkv = self._proj_qkv(normed_in, x_q=normed_q, x_sc=normed_scale)
+
+        # 2. QK-Norm + RoPE + Static KV Scatter
+        fused_qk_rope_kv = get_kernel("fused_qk_norm_rope_kv_scatter")
+        if fused_qk_rope_kv is not None and qkv.device.type == "npu" and qkv.dtype == torch.bfloat16:
+            k_cache = kv_cache.k_cache[self.layer_idx, :bsz]
+            v_cache = kv_cache.v_cache[self.layer_idx, :bsz]
+            q = fused_qk_rope_kv(
+                qkv.view(bsz, -1),
+                self.q_norm_weight,
+                self.k_norm_weight,
+                cos_table,
+                sin_table,
+                pos_index,
+                k_cache,
+                v_cache,
+            )
+        else:
+            q, k, v = torch.split(qkv, [self.q_local_dim, self.kv_local_dim, self.kv_local_dim], dim=-1)
+            q = rms_norm(q.view(bsz, 1, self.local_q_heads, self.head_dim), self.q_norm_weight, self.eps).transpose(1, 2)
+            k = rms_norm(k.view(bsz, 1, self.local_kv_heads, self.head_dim), self.k_norm_weight, self.eps).transpose(1, 2)
+            v = v.view(bsz, 1, self.local_kv_heads, self.head_dim).transpose(1, 2)
+            q, k = apply_rotary_pos_emb(q, k, cos, sin)
+            k_cache, v_cache = kv_cache.update_decode_static(self.layer_idx, k, v, pos_index, bsz=bsz)
+
+        # 3. Decode Attention + O Proj (TP=1: zero AllReduce!)
+        attn_out = decode_attention(
+            q,
+            k_cache,
+            v_cache,
+            kv_bool_mask_static=kv_bool_mask_static,
+            kv_mask_static=kv_mask_static,
+            num_q_heads=self.local_q_heads,
+            num_kv_heads=self.local_kv_heads,
+            head_dim=self.head_dim,
+            backend=self.attn_backend,
+            kv_window=kv_window,
+        )
+        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, 1, self.q_local_dim)
+        attn_out = self._proj_o(attn_out)
+
+        # 4. Fused Post-Attn Add + RMSNorm + Per-Token DynQuant (2 ops -> 1 op!)
+        fused_norm_dq = get_kernel("fused_add_rms_norm_dyn_quant")
+        if (
+            fused_norm_dq is not None
+            and attn_out.device.type == "npu"
+            and attn_out.dtype == torch.bfloat16
+            and abs(self.eps - 1e-6) < 1e-9
+            and self.cfg.hidden_size <= 4096
+        ):
+            normed_moe_2d, res_2d, moe_xq, moe_xsc = fused_norm_dq(
+                attn_out.view(bsz, -1),
+                residual.view(bsz, -1),
+                self.post_attention_layernorm_weight,
+            )
+        else:
+            normed_moe_3d, res_3d = fused_add_rms_norm(
+                attn_out, residual, self.post_attention_layernorm_weight, self.eps
+            )
+            normed_moe_2d = normed_moe_3d.view(bsz, -1)
+            res_2d = res_3d.view(bsz, -1)
+            moe_xq, moe_xsc = dynamic_quant_per_token(normed_moe_2d)
+
+        # 5. Cross-Layer Fused MoE Tail + Next Layer ResidualAdd + InputRMSNorm + DynQuant (3 ops -> 1 op!)
+        next_norm_2d, new_res_2d, next_q, next_sc = self.moe.forward_decode_w8a8_fused_cross_layer(
+            x_2d=normed_moe_2d,
+            residual_2d=res_2d,
+            next_norm_weight=next_norm_weight,
+            eps=self.eps,
+            x_q=moe_xq,
+            x_sc=moe_xsc,
+        )
+        return (
+            next_norm_2d.view(bsz, 1, -1),
+            new_res_2d.view(bsz, 1, -1),
+            next_q.view(bsz, 1, -1),
+            next_sc,
+        )
 
 
 class Qwen3MoEModel(nn.Module):
@@ -236,6 +395,9 @@ class Qwen3MoEModel(nn.Module):
         attn_backend: str = "auto",
         moe_decode_impl: str = "cube_gmm",
         quant: str = "bf16",
+        attn_quant: str = "bf16",
+        moe_grouped_min_b: int = 4,
+        enable_cross_layer_fusion: bool = True,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -244,6 +406,9 @@ class Qwen3MoEModel(nn.Module):
         self.max_seq_len = max_seq_len
         self.quant = quant
         self.is_w8a8 = (quant == "w8a8")
+        self.attn_quant = attn_quant if self.is_w8a8 else "bf16"
+        self.moe_grouped_min_b = int(moe_grouped_min_b)
+        self.enable_cross_layer_fusion = bool(enable_cross_layer_fusion)
         self.vocab_local = cfg.vocab_size // ctx.world_size
 
         dev = ctx.device
@@ -261,6 +426,8 @@ class Qwen3MoEModel(nn.Module):
                     attn_backend=attn_backend,
                     moe_decode_impl=moe_decode_impl,
                     quant=quant,
+                    attn_quant=self.attn_quant,
+                    moe_grouped_min_b=moe_grouped_min_b,
                 )
                 for i in range(cfg.num_hidden_layers)
             ]
@@ -362,6 +529,29 @@ class Qwen3MoEModel(nn.Module):
         return self._lm_head_greedy(last_hidden)
 
     @torch.inference_mode()
+    def forward_verify_tokens(
+        self,
+        input_ids: torch.Tensor,
+        kv_cache: StaticKVCache,
+        start_pos: int,
+    ) -> torch.Tensor:
+        """Exact lossless multi-token greedy verification for Speculative Decoding ([B, K+1] -> [B, K+1])."""
+        seq_len = input_ids.shape[1]
+        hidden = F.embedding(input_ids, self.embed_tokens)
+        residual: Optional[torch.Tensor] = None
+        cos, sin = self.rotary.get_cos_sin_prefill(start_pos, seq_len)
+
+        for layer in self.layers:
+            hidden, residual = layer.forward_prefill(
+                hidden, residual, cos, sin, kv_cache, start_pos=start_pos
+            )
+
+        hidden, _ = fused_add_rms_norm(hidden, residual, self.norm_weight, self.cfg.rms_norm_eps)
+        bsz = hidden.shape[0]
+        flat = hidden.reshape(bsz * seq_len, -1)
+        return self._lm_head_greedy(flat).view(bsz, seq_len)
+
+    @torch.inference_mode()
     def forward_decode(
         self,
         token_ids: torch.Tensor,
@@ -374,14 +564,59 @@ class Qwen3MoEModel(nn.Module):
     ) -> torch.Tensor:
         """ACLGraph-safe single-token decode forward: token_ids [B, 1] -> next_token [B]."""
         hidden = F.embedding(token_ids, self.embed_tokens)
-        residual: Optional[torch.Tensor] = None
-        use_fused = get_kernel("fused_qk_norm_rope_kv_scatter") is not None and hidden.device.type == "npu"
-        cos, sin = (None, None) if use_fused else self.rotary.get_cos_sin_decode(pos_index)
+        use_fused_qk = get_kernel("fused_qk_norm_rope_kv_scatter") is not None and hidden.device.type == "npu"
+        cos, sin = (None, None) if use_fused_qk else self.rotary.get_cos_sin_decode(pos_index)
 
+        # Scenario-1 V2 Cross-Layer Periodic Ring Fusion (TP=1 W8A8):
+        # Cuts 96 kernel launches/token across all 48 layers (Layer[L].Tail -> Layer[L+1].Head + Final Norm!)
+        use_cross_layer = (
+            self.enable_cross_layer_fusion
+            and self.is_w8a8
+            and self.ctx.world_size == 1
+            and (
+                (hidden.device.type == "npu" and get_kernel("fused_dequant_gather_add_rms_norm") is not None)
+                or hidden.device.type != "npu"
+            )
+        )
+        if use_cross_layer:
+            residual = hidden
+            normed = rms_norm(hidden, self.layers[0].input_layernorm_weight, self.cfg.rms_norm_eps)
+            normed_q, normed_sc = (
+                dynamic_quant_per_token(normed) if self.attn_quant in ("qkv_w8a8", "w8a8") else (None, None)
+            )
+            num_layers = len(self.layers)
+            for idx, layer in enumerate(self.layers):
+                next_gamma = (
+                    self.layers[idx + 1].input_layernorm_weight
+                    if idx + 1 < num_layers
+                    else self.norm_weight
+                )
+                normed, residual, normed_q, normed_sc = layer.forward_decode_cross_layer_w8a8(
+                    normed_in=normed,
+                    residual=residual,
+                    normed_q=normed_q,
+                    normed_scale=normed_sc,
+                    next_norm_weight=next_gamma,
+                    cos=cos,
+                    sin=sin,
+                    cos_table=self.rotary.cos_cache,
+                    sin_table=self.rotary.sin_cache,
+                    kv_cache=kv_cache,
+                    pos_index=pos_index,
+                    kv_bool_mask_static=kv_bool_mask_static,
+                    kv_mask_static=kv_mask_static,
+                    kv_window=kv_window,
+                )
+            last_hidden = normed[:, 0, :]
+            if return_logits:
+                return self._lm_head_full_logits(last_hidden)
+            return self._lm_head_greedy(last_hidden)
+
+        residual_opt: Optional[torch.Tensor] = None
         for layer in self.layers:
-            hidden, residual = layer.forward_decode(
+            hidden, residual_opt = layer.forward_decode(
                 hidden,
-                residual,
+                residual_opt,
                 cos,
                 sin,
                 self.rotary.cos_cache,
@@ -393,7 +628,7 @@ class Qwen3MoEModel(nn.Module):
                 kv_window=kv_window,
             )
 
-        hidden, _ = fused_add_rms_norm(hidden, residual, self.norm_weight, self.cfg.rms_norm_eps)
+        hidden, _ = fused_add_rms_norm(hidden, residual_opt, self.norm_weight, self.cfg.rms_norm_eps)
         last_hidden = hidden[:, 0, :]  # [B, H]
         if return_logits:
             return self._lm_head_full_logits(last_hidden)
