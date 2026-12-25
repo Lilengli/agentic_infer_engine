@@ -357,19 +357,23 @@ def evaluate_op_node(
 def expected_active_experts(
     num_experts: int,
     top_k: int,
-    num_tokens: int,
+    num_tokens: float,
     skew_ratio: float = 1.0,
 ) -> float:
-    """Expected unique active experts for `num_tokens` under uniform or real-weight skewed routing."""
+    """Expected unique active experts for `num_tokens` under uniform or real-weight skewed routing.
+
+    Smooth and strictly monotonic for continuous `num_tokens >= 1.0`, exact at `num_tokens == 1`.
+    """
     if num_experts <= 1:
         return 1.0
     if num_tokens <= 0:
         return 0.0
-    if num_tokens == 1:
+    if num_tokens <= 1.0:
         return float(min(num_experts, top_k))
-    uniform = num_experts * (1.0 - ((1.0 - top_k / num_experts) ** num_tokens))
-    # Skew cannot drop below top_k for B >= 1
-    return max(float(top_k), min(float(num_experts), uniform * skew_ratio))
+    uniform = num_experts * (1.0 - ((1.0 - top_k / num_experts) ** float(num_tokens)))
+    # Smoothly apply routing skew to multi-token expert expansion beyond single-token top_k
+    skewed = float(top_k) + max(0.0, uniform - float(top_k)) * skew_ratio
+    return max(float(top_k), min(float(num_experts), skewed))
 
 
 def compute_capacity_roofline(

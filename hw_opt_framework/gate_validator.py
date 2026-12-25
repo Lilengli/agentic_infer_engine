@@ -275,13 +275,19 @@ def validate_g4(run_dir: str | Path) -> GateResult:
             remediation=["Run `python -m hw_opt_framework plan-l4` and populate runtime verification."],
         )
     hw = load_json(p0_path)["hardware"]
-    rv = load_json(p5_path).get("runtime_verification", {})
+    p5 = load_json(p5_path)
+    rv = p5.get("runtime_verification", {})
+    sd = p5.get("speculative_decoding", {})
     acc = rv.get("e2e_accuracy_3level", {})
 
     g_ok = int(rv.get("num_captured_graphs", 999)) <= int(hw["max_static_graphs"])
     sync_ok = bool(rv.get("aclgraph_zero_d2h_sync", False))
     pad_ok = float(rv.get("pad_waste_pct", 100.0)) <= 15.0
     host_ok = float(rv.get("host_bubble_pct", 100.0)) <= 10.0
+    sd_active = bool(sd.get("active", False))
+    sd_ok = (not sd_active) or (
+        bool(sd.get("fits_hbm", False)) and float(sd.get("predicted_speedup", 0.0)) >= 1.0
+    )
     acc_ok = (
         float(acc.get("level1_48layer_cossim", 0.0)) >= 0.992
         and bool(acc.get("level2_cb_invariance_passed", False))
@@ -293,6 +299,13 @@ def validate_g4(run_dir: str | Path) -> GateResult:
         GateCheckItem("aclgraph_zero_d2h_sync", sync_ok, str(sync_ok), "True"),
         GateCheckItem("pad_waste_within_limit", pad_ok, f"{rv.get('pad_waste_pct')}%", "<= 15.0%"),
         GateCheckItem("host_bubble_within_limit", host_ok, f"{rv.get('host_bubble_pct')}%", "<= 10.0%"),
+        GateCheckItem(
+            "speculative_decoding_soundness",
+            sd_ok,
+            f"active={sd_active}, speedup={sd.get('predicted_speedup', 1.0)}x, fits_hbm={sd.get('fits_hbm', True)}",
+            "inactive OR (speedup >= 1.0x & fits_hbm)",
+            detail=str(sd.get("decision_reason", "")) if not sd_ok else "",
+        ),
         GateCheckItem(
             "e2e_3level_accuracy_passed",
             acc_ok,
@@ -306,6 +319,12 @@ def validate_g4(run_dir: str | Path) -> GateResult:
     if not acc_ok:
         rollback = "S5"
         remediation.append("End-to-end accuracy regression: roll back to S5 (L2) to isolate drifting kernel.")
+    elif not sd_ok:
+        rollback = "S6"
+        remediation.append(
+            "Speculative Decoding produces negative speedup or HBM overflow in this regime: "
+            "set --spec-decode auto/off, increase accept_rate/task fit, or quantize draft model."
+        )
     elif not passed:
         rollback = "S6"
         remediation.append("Runtime overhead/padding violation: re-run L4.2 DP bucketing or enable Slot Compaction.")

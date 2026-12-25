@@ -14,6 +14,8 @@ from hw_opt_framework.schemas import (
     save_json,
 )
 
+from hw_opt_framework.spec_decode import SpecDecodeConfig, evaluate_speculative_decoding
+
 __all__ = [
     "FusedSubgraphSpec",
     "GateCheckItem",
@@ -23,7 +25,9 @@ __all__ = [
     "OpNode",
     "ParallelPlan",
     "PrecisionSpec",
+    "SpecDecodeConfig",
     "TopologyInfo",
+    "evaluate_speculative_decoding",
     "load_json",
     "save_json",
 ]

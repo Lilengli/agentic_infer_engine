@@ -158,6 +158,29 @@ flowchart TD
     Q5 -- "NO (已达SLA且贴近SOL)" --> Converged(["G6 PASS: 优化收敛，生成最终审计报告"])
 ```
 
+### 子图 D：投机解码开关（`off | auto | on`）与开启后的 `L0 → L5` 级联再优化图
+
+投机解码并非无条件正优化：在 **Dense 低并发**下验证几乎免费，但在 **稀疏 MoE 低接受率**（并行验证 $K+1$ 个 Token 导致活跃唯一专家数 $E_{\text{active}}$ 暴涨）或 **高并发 Compute-Bound** 下可能产生负加速。框架将其建模为 **L0 物理准入开关 + 全栈部署级联再优化**：
+
+```mermaid
+flowchart TD
+    SD_In["投机解码开关 (mode = off | auto | on)\n输入: draft_source(mtp/eagle/draft_model/ngram) + 接受率 alpha + 模型(Dense/MoE) + (B, S_kv)"] --> SD_Check
+
+    SD_Check{"L0.1/L0.2/L0.3 定量收益准入:\nSpeedup_SD(B, K*) >= 1.10\n且 Extra_HBM <= KV_Avail ?"}
+
+    SD_Check -- "NO (MoE专家膨胀 / Compute-Bound / 显存不足)" --> SD_Off["自动置 OFF (若强制 on 则 G4 FAIL)\n保持常规 [B, 1] Decode 部署"]
+    SD_Check -- "YES (锁定最优 K* 与受益并发上限 B_sd_max)" --> SD_On["激活投机解码: 单步有效Token跃迁 T_eff = B*(K*+1)"]
+
+    SD_On --> C_L01["L0.3/L1 再优化:\n扣除草稿权重+K*前瞻KV显存\n允许Draft模型激进INT8/INT4量化(Target无损校正)"]
+    SD_On --> C_L2["L2 算子再优化:\nDecode Attn -> Multi-Query/Tree-Mask Verify Attn (单次KV扫描)\nMoE按 T_eff 重判拐点(可能由GEMV晋升GroupedGEMM)\n词表切分图内拒绝采样"]
+    SD_On --> C_L3["L3 融合重搜:\n以 T_eff=B*(K*+1) 重跑周期环形图融合\n校验UB/L1不溢出, 收获(K*+1)x激活减流"]
+    SD_On --> C_L4["L4 执行图与KV治理再优化:\n固定K*捕获Verify静态图 [B, K*+1]\n分桶自适应退避: B<=B_sd_max走投机, B>B_sd_max无缝切回[B,1]\nKV池支持 O(1) 拒绝指针回滚"]
+    SD_On --> C_L5["L5 多卡部署再优化:\n小Draft模型在TP>1节点上优先单卡复制(TP_draft=1 零AllReduce)\nTarget AllReduce alpha均摊至tau个Token\nDP改为动态活跃Token均衡路由"]
+```
+
+**准入物理公式（含 Dense vs MoE 专家膨胀模型）**：
+$$\text{Speedup}_{\text{SD}}(B, K) = \frac{\tau(K)\cdot T_{\text{verify}}(B, 1)}{T_{\text{draft}}(B, K) + T_{\text{verify}}(B, K+1)} \ge 1.10, \quad \tau(K) = \frac{1-\alpha^{K+1}}{1-\alpha}$$
+
 ---
 
 ## 三、核心数学公式与约束定义

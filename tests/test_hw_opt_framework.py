@@ -30,6 +30,7 @@ from hw_opt_framework.l4_bucketing import (
     run_l4_planning,
 )
 from hw_opt_framework.schemas import HardwareSpec, PrecisionSpec, save_json
+from hw_opt_framework.spec_decode import SpecDecodeConfig, evaluate_speculative_decoding
 
 
 class TestL0Modeler(unittest.TestCase):
@@ -304,6 +305,102 @@ class TestGatesAndDiagnosisRouter(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 0)
+
+
+class TestSpeculativeDecodingSwitch(unittest.TestCase):
+    def test_dense_low_batch_auto_enables_and_replicates_draft(self):
+        hw = HardwareSpec()
+        model = MODEL_PRESETS["llama3-70b-dense"]
+        topo = parse_npu_smi_topo(TOPO_PRESET_TEXTS["910b2c_8card_full"])
+        prec = PRECISION_PRESETS["w8a8"]
+        plan = plan_parallelism_s1(hw, topo, model, prec, target_batch_local=2)
+        self.assertGreaterEqual(plan.tp, 2)
+
+        sd = evaluate_speculative_decoding(
+            hw=hw,
+            model=model,
+            precision=prec,
+            parallel=plan,
+            batch_local=2,
+            seq_len=2048,
+            cfg=SpecDecodeConfig(
+                mode="auto", draft_source="draft_model", accept_rate=0.75, draft_params_b=1.0
+            ),
+        )
+        self.assertTrue(sd["should_enable"])
+        self.assertTrue(sd["active"])
+        self.assertGreater(sd["predicted_speedup"], 1.5)
+        self.assertGreater(sd["optimal_k"], 0)
+        reopt = sd["deployment_reoptimization_plan"]
+        self.assertEqual(
+            reopt["L5_multi_card_deployment"]["draft_placement"]["placement"],
+            "replicated_tp1_zero_comm",
+        )
+
+    def test_sparse_moe_low_accept_chat_auto_disables_and_forced_on_fails_g4(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            run_l0_probe(d, model_preset="qwen3-30b-a3b", topo_preset="910b2c_4card_2x2")
+            run_s1_s2_planning(d, precision_name="w8a8", batch_local=1, seq_len=1024)
+            run_l3_search(d)
+
+            # Auto mode with open-chat draft_model (alpha=0.55) on sparse MoE B=1 -> auto OFF due to expert expansion!
+            cfg_auto = run_l4_planning(
+                d,
+                scenario="low_batch",
+                max_batch=8,
+                spec_cfg=SpecDecodeConfig(
+                    mode="auto", draft_source="draft_model", accept_rate=0.55, draft_params_b=0.6
+                ),
+            )
+            sd_auto = cfg_auto["speculative_decoding"]
+            self.assertFalse(sd_auto["should_enable"])
+            self.assertFalse(sd_auto["active"])
+            self.assertIn("MoE Expert Expansion", sd_auto["decision_reason"])
+            self.assertTrue(validate_gate(d, "G4").passed)
+
+            # Forcing mode="on" in a negative-speedup regime (speedup < 1.0) MUST fail G4!
+            cfg_forced = run_l4_planning(
+                d,
+                scenario="low_batch",
+                max_batch=8,
+                spec_cfg=SpecDecodeConfig(
+                    mode="on", draft_source="draft_model", accept_rate=0.45, draft_params_b=1.5
+                ),
+            )
+            self.assertTrue(cfg_forced["speculative_decoding"]["active"])
+            self.assertLess(cfg_forced["speculative_decoding"]["predicted_speedup"], 1.0)
+            g4 = validate_gate(d, "G4")
+            self.assertFalse(g4.passed)
+            self.assertEqual(g4.rollback_target, "S6")
+
+    def test_sparse_moe_high_accept_code_enables_with_bucket_promotion_and_bypass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            run_l0_probe(d, model_preset="qwen3-30b-a3b", topo_preset="910b2c_4card_2x2")
+            run_s1_s2_planning(d, precision_name="w8a8", batch_local=4, seq_len=2048)
+            run_l3_search(d)
+
+            cfg = run_l4_planning(
+                d,
+                scenario="enterprise",
+                max_batch=32,
+                spec_cfg=SpecDecodeConfig(
+                    mode="auto", draft_source="ngram_lookup", accept_rate=0.85
+                ),
+            )
+            sd = cfg["speculative_decoding"]
+            self.assertTrue(sd["should_enable"])
+            self.assertTrue(sd["active"])
+            self.assertGreater(sd["predicted_speedup"], 1.3)
+            self.assertTrue(validate_gate(d, "G4").passed)
+
+            bindings = cfg["bucketing_plan"]["bucket_bindings"]
+            # Small bucket B=1 uses SD & upgrades Attention to MultiQuery_Verify_Attn + promotes MoE kernel
+            b1 = next(b for b in bindings if b["bucket_batch"] == 1)
+            self.assertTrue(b1["spec_decode_active"])
+            self.assertIn("MultiQuery_Verify_Attn", b1["bound_attn_variant"])
+            self.assertGreater(b1["effective_tokens_per_step"], 1)
 
 
 if __name__ == "__main__":

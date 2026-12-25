@@ -11,7 +11,15 @@ from hw_opt_framework.l0_modeler import MODEL_PRESETS, TOPO_PRESET_TEXTS, run_l0
 from hw_opt_framework.l1_l5_planner import PRECISION_PRESETS, run_s1_s2_planning
 from hw_opt_framework.l3_fusion_search import run_l3_search
 from hw_opt_framework.l4_bucketing import SCENARIO_PLAYBOOKS, run_l4_planning
-from hw_opt_framework.schemas import GateResult, save_json
+from hw_opt_framework.schemas import (
+    GateResult,
+    HardwareSpec,
+    ModelSpec,
+    ParallelPlan,
+    PrecisionSpec,
+    load_json,
+)
+from hw_opt_framework.spec_decode import DRAFT_SOURCES, SpecDecodeConfig, evaluate_speculative_decoding
 
 
 def _print_gate(res: GateResult) -> None:
@@ -134,17 +142,74 @@ def _cmd_search_l3(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_spec_decode(sd: dict) -> None:
+    state = "ON" if sd["active"] else "OFF"
+    print(
+        f"[SpecDecode Switch] mode={sd['mode']} | draft={sd['draft_source']} | active={state} | "
+        f"K*={sd['optimal_k']} (verify_len={sd['verify_len']}) | tau={sd['mean_accepted_tokens']} | "
+        f"speedup={sd['predicted_speedup']:.2f}x | B_sd_max={sd['max_beneficial_batch']} | "
+        f"extra_HBM={sd['extra_hbm_gb']}GB"
+    )
+    print(f"  Verdict: {sd['decision_reason']}")
+    reopt = sd.get("deployment_reoptimization_plan") or {}
+    if reopt:
+        print(f"  Cascade Deployment Re-Optimization (T_eff={reopt['effective_tokens_per_verify_step']}):")
+        print(f"    - L0/L1 : {reopt['L0_L1_memory_and_precision']['action']}")
+        print(f"    - L2    : {reopt['L2_kernel_microarch']['attention_kernel_upgrade']}")
+        print(f"              {reopt['L2_kernel_microarch']['moe_regime_shift']}")
+        print(f"    - L3    : {reopt['L3_fusion_research']['action']}")
+        print(f"    - L4    : {reopt['L4_runtime_and_bucketing']['bucket_routing_policy']}")
+        print(f"              {reopt['L4_runtime_and_bucketing']['kv_cache_rollback']}")
+        print(
+            f"    - L5    : draft_placement={reopt['L5_multi_card_deployment']['draft_placement'].get('placement')} | "
+            f"{reopt['L5_multi_card_deployment']['comm_effect']}"
+        )
+
+
+def _cmd_eval_spec_decode(args: argparse.Namespace) -> int:
+    rdir = Path(args.run_dir)
+    prof = load_json(rdir / "00_hw_profile.json")
+    p1 = load_json(rdir / "01_parallel_plan.json")
+    p2 = load_json(rdir / "02_precision_dag.json")
+    ds = p2.get("dag_summary", {})
+    cfg = SpecDecodeConfig(
+        mode=args.spec_decode,
+        draft_source=args.draft_source,
+        accept_rate=args.accept_rate,
+        draft_params_b=args.draft_params_b,
+    )
+    sd = evaluate_speculative_decoding(
+        hw=HardwareSpec(**prof["hardware"]),
+        model=ModelSpec(**prof["model"]),
+        precision=PrecisionSpec(**p2["precision"]),
+        parallel=ParallelPlan(**p1["parallel_plan"]),
+        batch_local=args.batch_local or int(ds.get("batch_local", 16)),
+        seq_len=args.seq_len or int(ds.get("seq_len", 1024)),
+        cfg=cfg,
+    )
+    _print_spec_decode(sd)
+    return 0
+
+
 def _cmd_plan_l4(args: argparse.Namespace) -> int:
+    spec_cfg = SpecDecodeConfig(
+        mode=getattr(args, "spec_decode", "off"),
+        draft_source=getattr(args, "draft_source", "none"),
+        accept_rate=getattr(args, "accept_rate", 0.75),
+        draft_params_b=getattr(args, "draft_params_b", 0.6),
+    )
     cfg = run_l4_planning(
         run_dir=args.run_dir,
         scenario=args.scenario,
         max_batch=args.max_batch,
         max_variants=args.max_variants,
+        spec_cfg=spec_cfg,
     )
     bp = cfg["bucketing_plan"]
     msel = cfg["varlen_variant_selection"]["moe"]
     asel = cfg["varlen_variant_selection"]["decode_attention"]
     print(f"[S4/S6 L4.2] Scenario={cfg['scenario']} ({cfg['playbook']['name']})")
+    _print_spec_decode(cfg["speculative_decoding"])
     print(
         f"  MoE Selected Variants  : {msel['selected_variants']} (regret={msel['regret_pct']}%)"
     )
@@ -156,9 +221,10 @@ def _cmd_plan_l4(args: argparse.Namespace) -> int:
         f"Crossover={bp['detected_moe_crossover_points']} | PadWaste={bp['expected_pad_waste_pct']}%"
     )
     for b in bp["bucket_bindings"]:
+        sd_tag = f" [SD q={b['verify_tokens_per_step']}, T_eff={b['effective_tokens_per_step']}]" if b.get("spec_decode_active") else ""
         print(
             f"    B={b['bucket_batch']:>2} covers {b['covered_range']:<8} (p={b['prob_mass']:.3f}) -> "
-            f"MoE={b['bound_moe_variant']} | Attn={b['bound_attn_variant']}"
+            f"MoE={b['bound_moe_variant']} | Attn={b['bound_attn_variant']}{sd_tag}"
         )
     return 0
 
@@ -249,12 +315,27 @@ def build_parser() -> argparse.ArgumentParser:
     p3.set_defaults(func=_cmd_search_l3)
 
     # plan-l4
-    p4 = sub.add_parser("plan-l4", help="S4/S6 (L4.2): Variable-length variant selection & DP bucketing")
+    p4 = sub.add_parser("plan-l4", help="S4/S6 (L4.2): Variable-length variant selection, DP bucketing & SpecDecode")
     p4.add_argument("--run-dir", required=True)
     p4.add_argument("--scenario", default="enterprise", choices=sorted(SCENARIO_PLAYBOOKS))
     p4.add_argument("--max-batch", type=int, default=32)
     p4.add_argument("--max-variants", type=int, default=2)
+    p4.add_argument("--spec-decode", default="off", choices=["off", "auto", "on"])
+    p4.add_argument("--draft-source", default="none", choices=list(DRAFT_SOURCES))
+    p4.add_argument("--accept-rate", type=float, default=0.75)
+    p4.add_argument("--draft-params-b", type=float, default=0.6)
     p4.set_defaults(func=_cmd_plan_l4)
+
+    # eval-spec-decode
+    psd = sub.add_parser("eval-spec-decode", help="Evaluate Speculative Decoding suitability & L0-L5 cascade plan")
+    psd.add_argument("--run-dir", required=True)
+    psd.add_argument("--spec-decode", default="auto", choices=["off", "auto", "on"])
+    psd.add_argument("--draft-source", default="mtp_native", choices=list(DRAFT_SOURCES))
+    psd.add_argument("--accept-rate", type=float, default=0.75)
+    psd.add_argument("--draft-params-b", type=float, default=0.6)
+    psd.add_argument("--batch-local", type=int, default=None)
+    psd.add_argument("--seq-len", type=int, default=None)
+    psd.set_defaults(func=_cmd_eval_spec_decode)
 
     # validate-gate
     pg = sub.add_parser("validate-gate", help="Validate Hard Gate G0..G6")
@@ -289,6 +370,10 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--scenario", default="enterprise", choices=sorted(SCENARIO_PLAYBOOKS))
     pr.add_argument("--max-batch", type=int, default=32)
     pr.add_argument("--max-variants", type=int, default=2)
+    pr.add_argument("--spec-decode", default="off", choices=["off", "auto", "on"])
+    pr.add_argument("--draft-source", default="none", choices=list(DRAFT_SOURCES))
+    pr.add_argument("--accept-rate", type=float, default=0.75)
+    pr.add_argument("--draft-params-b", type=float, default=0.6)
     pr.set_defaults(func=_cmd_run_demo)
 
     return p

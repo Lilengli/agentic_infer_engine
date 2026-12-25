@@ -17,6 +17,7 @@ from hw_opt_framework.schemas import (
     save_json,
     to_dict,
 )
+from hw_opt_framework.spec_decode import SpecDecodeConfig, evaluate_speculative_decoding
 
 
 @dataclass
@@ -419,8 +420,9 @@ def run_l4_planning(
     scenario: str = "enterprise",
     max_batch: int = 32,
     max_variants: int = 2,
+    spec_cfg: Optional[SpecDecodeConfig] = None,
 ) -> Dict[str, object]:
-    """Execute S4/S6 L4.2 variable-length variant selection + DP bucketing and save `05_runtime_config.json`."""
+    """Execute S4/S6 L4.2 variable-length variant selection + DP bucketing + SpecDecode cascade."""
     rdir = Path(run_dir)
     prof = load_json(rdir / "00_hw_profile.json")
     p1 = load_json(rdir / "01_parallel_plan.json")
@@ -430,17 +432,33 @@ def run_l4_planning(
     model = ModelSpec(**prof["model"])
     parallel = ParallelPlan(**p1["parallel_plan"])
     precision = PrecisionSpec(**p2["precision"])
+    dag_sum = p2.get("dag_summary", {})
+    batch_local = int(dag_sum.get("batch_local", 16))
+    seq_len = int(dag_sum.get("seq_len", 1024))
 
     if scenario not in SCENARIO_PLAYBOOKS:
         raise ValueError(f"Unknown scenario '{scenario}'. Choices: {sorted(SCENARIO_PLAYBOOKS)}")
 
-    playbook = SCENARIO_PLAYBOOKS[scenario]
+    playbook = dict(SCENARIO_PLAYBOOKS[scenario])
     samples = build_scenario_distribution(scenario, max_batch=max_batch)
     moe_cat = _make_moe_variant_latency_models(model, precision, parallel, hw)
     attn_cat = _make_attn_variant_latency_models(model, precision, parallel, hw)
 
     moe_sel = select_variants_expected_regret(samples, moe_cat, max_variants=max_variants)
     attn_sel = select_variants_expected_regret(samples, attn_cat, max_variants=max_variants)
+
+    # Evaluate L4.4 Speculative Decoding switch & L0-L5 cascade re-optimization
+    effective_spec_cfg = spec_cfg or SpecDecodeConfig(mode="off")
+    sd_eval = evaluate_speculative_decoding(
+        hw=hw,
+        model=model,
+        precision=precision,
+        parallel=parallel,
+        batch_local=batch_local,
+        seq_len=seq_len,
+        cfg=effective_spec_cfg,
+    )
+    playbook["enable_speculative_mtp"] = bool(sd_eval["active"])
 
     # Only pass selected top-m variants into joint static bucket DP
     moe_sub = {k: moe_cat[k] for k in moe_sel["selected_variants"]}
@@ -453,11 +471,34 @@ def run_l4_planning(
         mandatory_buckets=playbook["mandatory_small_buckets"],
     )
 
+    # Cascade L2/L4.2 bucket re-binding when Speculative Decoding is active:
+    # - Buckets with B <= B_sd_max run Verify Graph [B, K*+1], promoting MoE kernel at T_eff = B*(K*+1)
+    #   and upgrading Attention to Multi-Query / Tree-Mask Verify Attention.
+    # - Buckets with B > B_sd_max auto-bypass cleanly to standard [B, 1] Decode Graph!
+    opt_k = int(sd_eval["optimal_k"])
+    b_sd_max = int(sd_eval["max_beneficial_batch"])
+    for b_entry in dp_plan["bucket_bindings"]:
+        b_bkt = int(b_entry["bucket_batch"])
+        if sd_eval["active"] and (b_bkt <= b_sd_max or (effective_spec_cfg.mode == "on" and b_sd_max == 0)):
+            verify_len = opt_k + 1
+            t_eff = b_bkt * verify_len
+            promoted_moe = min(moe_sub.keys(), key=lambda m: moe_sub[m](t_eff, seq_len))
+            b_entry["spec_decode_active"] = True
+            b_entry["verify_tokens_per_step"] = verify_len
+            b_entry["effective_tokens_per_step"] = t_eff
+            b_entry["bound_moe_variant"] = promoted_moe
+            b_entry["bound_attn_variant"] = f"MultiQuery_Verify_Attn(q={verify_len})"
+        else:
+            b_entry["spec_decode_active"] = False
+            b_entry["verify_tokens_per_step"] = 1
+            b_entry["effective_tokens_per_step"] = b_bkt
+
     runtime_cfg = {
         "schema_version": "1.0",
         "node": "S6",
         "scenario": scenario,
         "playbook": playbook,
+        "speculative_decoding": sd_eval,
         "varlen_variant_selection": {
             "moe": moe_sel,
             "decode_attention": attn_sel,

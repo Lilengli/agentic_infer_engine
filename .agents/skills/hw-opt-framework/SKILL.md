@@ -71,14 +71,29 @@ Store all intermediate structured state files in a run workspace (default: `hw_o
    python -m hw_opt_framework validate-gate --run-dir hw_opt_runs/default --gate G2
    ```
 
-### Phase 3 — `S4` & `S5` (`L4.2a` VarLen Variant Selection + `L2` Kernel Micro-Architecture)
-1. Select the top-$m$ ($m \le 4$) kernel variants minimizing Expected Regret over the variable-length workload distribution $P(B, S)$ and solve optimal static buckets ($\le G_{\max}$):
+### Phase 3 — `S4` & `S5` (`L4.2a` VarLen Variant Selection + SpecDecode Switch + `L2` Kernel Micro-Architecture)
+1. Evaluate the **Speculative Decoding Switch** (`off | auto | on`) before finalizing `L2`/`L3`/`L4` deployment (explicitly accounts for Dense zero-weight-growth vs MoE active-expert expansion $E_{\text{active}}(B(K+1))$ and HBM headroom):
+   ```bash
+   python -m hw_opt_framework eval-spec-decode \
+     --run-dir hw_opt_runs/default \
+     --spec-decode auto \
+     --draft-source ngram_lookup \
+     --accept-rate 0.80
+   ```
+2. Select the top-$m$ ($m \le 4$) kernel variants minimizing Expected Regret over the variable-length workload distribution $P(B, S)$ and solve optimal static buckets ($\le G_{\max}$) with automatic per-bucket SpecDecode bypass ($B \le B_{\text{sd\_max}}$ runs `[B, K*+1]`, $B > B_{\text{sd\_max}}$ bypasses to `[B, 1]`):
    ```bash
    python -m hw_opt_framework plan-l4 \
      --run-dir hw_opt_runs/default \
-     --scenario enterprise
+     --scenario enterprise \
+     --spec-decode auto --draft-source ngram_lookup --accept-rate 0.80
    ```
-2. Implement/tune ONLY the fused subgraphs from `03_fusion_plan.json` and variants from `S4`, enforcing:
+   - **If Speculative Decoding activates (`active == True`), execute the L0–L5 Cascade Re-Optimization**:
+     - `L0.3/L1`: Reserve draft weights + $K^*+1$ lookahead KV slots (Draft Model may use aggressive INT8/INT4 since Target rejection sampling preserves exact distribution);
+     - `L2`: Upgrade Decode Attention (`q_len=1`) to **Multi-Query / Tree-Mask Verify Attention** (`q_len=K*+1`, 1× shared KV scan), re-check MoE variant promotion at $T_{\text{eff}} = B(K^*+1)$, and run vocab-sharded Top-K + rejection sampling inside the graph;
+     - `L3`: Re-run `search-l3` at effective batch $T_{\text{eff}} = B(K^*+1)$ to re-verify UB/L1 SRAM budget and capture $(K^*+1)\times$ larger activation fusion savings;
+     - `L4`: Capture fixed-$K^*$ Verify Graph `[B, K*+1]`, enable per-bucket auto-bypass above $B_{\text{sd\_max}}$, capture draft loop to eliminate Host bubbles, and enable **O(1) KV pointer rollback** for rejected tokens;
+     - `L5`: For `draft_model` on `TP > 1` Target nodes, prefer **replicated `TP_draft=1` (zero AllReduce)** over sharded `TP_draft=TP`; switch DP load balancing to dynamic active-token routing due to acceptance-rate variance.
+3. Implement/tune ONLY the fused subgraphs from `03_fusion_plan.json` and variants from `S4`, enforcing:
    - **L2.1**: 1:2 AIC↔AIV mapping & `MIX_AIC_1_2` symmetric tile pipelining;
    - **L2.2**: Scenario-specific memory access specialization + `cu_seqlens`/`seq_lens` device-side pointer hiding;
    - **L2.3**: General $N$-stage Multi-Buffering ($N_{\text{buf}} \in \{2,3,4\}$) jointly searched with Tile size + 24-AIC/48-AIV wave balancing;
