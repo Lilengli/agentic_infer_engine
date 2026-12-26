@@ -207,15 +207,21 @@ class TestScenario1V2Parity(unittest.TestCase):
         )
 
     def test_static_ascend_c_syntax_and_sync_hygiene_audit(self):
-        """Static audit of all Scenario-1 V2 Ascend C kernels: balanced braces, SetFlag/WaitFlag pairing, 16-op exports."""
+        """Static audit of all Scenario-1 V2 Ascend C kernels: balanced braces, SetFlag/WaitFlag, zero __host__ lambdas, 19-op exports."""
         kernel_files = [
             ROOT / "csrc/FusedAddRmsNormDynQuant/question/op_kernel/fused_add_rms_norm_dyn_quant.cpp",
             ROOT / "csrc/FusedDequantGatherAddRmsNorm/question/op_kernel/fused_dequant_gather_add_rms_norm.cpp",
             ROOT / "csrc/FusedQkNormRopeKvScatter/question/op_kernel/fused_qk_norm_rope_kv_scatter.cpp",
+            ROOT / "csrc/DenseCubeGemvInt8/question/op_kernel/dense_cube_gemv_int8.cpp",
+            ROOT / "csrc/FusedDequantQkNormRopeKvScatter/question/op_kernel/fused_dequant_qk_norm_rope_kv_scatter.cpp",
+            ROOT / "csrc/FusedDequantAddRmsNormDynQuant/question/op_kernel/fused_dequant_add_rms_norm_dyn_quant.cpp",
             ROOT / "csrc/IndexedCubeGemvInt8/question/op_host/indexed_cube_gemv_int8.cpp",
             ROOT / "csrc/IndexedCubeGemv/question/op_host/indexed_cube_gemv.cpp",
             ROOT / "csrc/FusedAddRmsNormDynQuant/question/op_host/fused_add_rms_norm_dyn_quant.cpp",
             ROOT / "csrc/FusedDequantGatherAddRmsNorm/question/op_host/fused_dequant_gather_add_rms_norm.cpp",
+            ROOT / "csrc/DenseCubeGemvInt8/question/op_host/dense_cube_gemv_int8.cpp",
+            ROOT / "csrc/FusedDequantQkNormRopeKvScatter/question/op_host/fused_dequant_qk_norm_rope_kv_scatter.cpp",
+            ROOT / "csrc/FusedDequantAddRmsNormDynQuant/question/op_host/fused_dequant_add_rms_norm_dyn_quant.cpp",
         ]
         for path in kernel_files:
             src = path.read_text(encoding="utf-8")
@@ -223,12 +229,17 @@ class TestScenario1V2Parity(unittest.TestCase):
             self.assertEqual(src.count("("), src.count(")"), f"Unbalanced parens in {path}")
             if "op_kernel" in str(path):
                 self.assertIn("KERNEL_TASK_TYPE_DEFAULT", src, f"Missing KERNEL_TASK_TYPE_DEFAULT in {path}")
+                # bisheng defaults C++ lambdas inside __aicore__ to __host__ -> strictly forbid!
+                self.assertIsNone(
+                    re.search(r"\[[&=,\s]*\]\s*\(", src),
+                    f"Forbidden C++ lambda in __aicore__ kernel {path}!",
+                )
                 # Every SetFlag<HardEvent::X>(ev) must have matching WaitFlag<HardEvent::X>(ev)
                 sets = re.findall(r"SetFlag<HardEvent::(\w+)>\((\w+)\)", src)
                 waits = re.findall(r"WaitFlag<HardEvent::(\w+)>\((\w+)\)", src)
                 self.assertEqual(sorted(sets), sorted(waits), f"Unpaired SetFlag/WaitFlag in {path}")
-                # Multi-iteration MTE3 hygiene check on new kernels
-                if "FusedAddRmsNorm" in str(path) or "FusedDequantGatherAddRmsNorm" in str(path):
+                # Multi-iteration MTE3 hygiene check on AIV fused norm kernels
+                if "AddRmsNorm" in str(path):
                     self.assertIn("HardEvent::MTE3_V", src)
                     self.assertIn("HardEvent::MTE3_S", src)
                     self.assertIn("HardEvent::V_MTE2", src)
@@ -236,12 +247,18 @@ class TestScenario1V2Parity(unittest.TestCase):
                 self.assertIn("OP_ADD(", src, f"Missing OP_ADD in {path}")
                 self.assertIn("REGISTER_TILING_DATA_CLASS(", src, f"Missing REGISTER_TILING_DATA_CLASS in {path}")
 
-        # Combined pybind.cpp on op #16 must export ALL 16 ops
-        pybind16 = (ROOT / "csrc/FusedDequantGatherAddRmsNorm/validation/pybind.cpp").read_text(encoding="utf-8")
-        exported = re.findall(r'm\.def\("(\w+)"', pybind16)
-        self.assertEqual(len(exported), 16, f"Expected 16 exported ops, found {len(exported)}: {exported}")
-        self.assertIn("fused_add_rms_norm_dyn_quant", exported)
-        self.assertIn("fused_dequant_gather_add_rms_norm", exported)
+        # Combined pybind.cpp on op #19 must export ALL 19 ops
+        pybind19 = (ROOT / "csrc/FusedDequantAddRmsNormDynQuant/validation/pybind.cpp").read_text(encoding="utf-8")
+        exported = re.findall(r'm\.def\("(\w+)"', pybind19)
+        self.assertEqual(len(exported), 19, f"Expected 19 exported ops, found {len(exported)}: {exported}")
+        for req in (
+            "fused_add_rms_norm_dyn_quant",
+            "fused_dequant_gather_add_rms_norm",
+            "dense_cube_gemv_int8",
+            "fused_dequant_qk_norm_rope_kv_scatter",
+            "fused_dequant_add_rms_norm_dyn_quant",
+        ):
+            self.assertIn(req, exported)
 
 
 if __name__ == "__main__":

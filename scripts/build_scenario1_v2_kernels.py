@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-ALL_16_OPS = [
+ALL_19_OPS = [
     ("FusedQkNormRopeKvScatter", ["fused_qk_norm_rope_kv_scatter"]),
     ("IndexedCubeGemv", ["indexed_cube_gemv"]),
     ("FusedTopkSoftmaxRenorm", ["fused_topk_softmax_renorm"]),
@@ -45,14 +45,17 @@ ALL_16_OPS = [
     ("FusedGatherWeightedSumBf16", ["fused_gather_weighted_sum_bf16"]),
     ("FusedAddRmsNormDynQuant", ["fused_add_rms_norm_dyn_quant"]),
     ("FusedDequantGatherAddRmsNorm", ["fused_dequant_gather_add_rms_norm"]),
+    ("DenseCubeGemvInt8", ["dense_cube_gemv_int8"]),
+    ("FusedDequantQkNormRopeKvScatter", ["fused_dequant_qk_norm_rope_kv_scatter"]),
+    ("FusedDequantAddRmsNormDynQuant", ["fused_dequant_add_rms_norm_dyn_quant"]),
 ]
 
 SCENARIO1_V2_OPS = {
-    "FusedQkNormRopeKvScatter",
     "IndexedCubeGemv",
     "IndexedCubeGemvInt8",
-    "FusedAddRmsNormDynQuant",
-    "FusedDequantGatherAddRmsNorm",
+    "DenseCubeGemvInt8",
+    "FusedDequantQkNormRopeKvScatter",
+    "FusedDequantAddRmsNormDynQuant",
 }
 
 
@@ -88,10 +91,17 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
     grp_gemm = get_kernel("compact_grouped_cube_gemm_int8")
     grp_wsum = get_kernel("fused_dequant_gather_weighted_sum")
     qk_rope = get_kernel("fused_qk_norm_rope_kv_scatter")
+    dense_i8 = get_kernel("dense_cube_gemv_int8")
+    deq_qk_rope = get_kernel("fused_dequant_qk_norm_rope_kv_scatter")
+    deq_norm_dq = get_kernel("fused_dequant_add_rms_norm_dyn_quant")
 
     assert all(
-        fn is not None for fn in (fused_norm_dq, fused_cross, gemv_i8, gemv_bf, deq_swi_q, deq_wsum, qk_rope)
-    ), "Failed to load Scenario-1 V2 custom kernels!"
+        fn is not None
+        for fn in (
+            fused_norm_dq, fused_cross, gemv_i8, gemv_bf, deq_swi_q, deq_wsum,
+            qk_rope, dense_i8, deq_qk_rope, deq_norm_dq,
+        )
+    ), "Failed to load Scenario-1 V2 Round-2 custom kernels!"
 
     def time_aclgraph(fn, warmup=15, repeat=100):
         for _ in range(5):
@@ -298,37 +308,75 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
         )
 
     # ------------------------------------------------------------------
-    # 4. A/B Microbench: WQKV & WO BF16 F.linear vs W8A8 npu_quant_matmul (zero extra quant!)
+    # 4. Verify & Benchmark Pure-AIC INT8 Attention (#17 DenseCubeGemvInt8 + #18 + #19) vs BF16 & CANN W8A8!
     # ------------------------------------------------------------------
-    print("\n=== [Gate G3-4] Attention QKV (2048x5120) & O (4096x2048): BF16 vs Zero-Quant-Launch W8A8 ===", flush=True)
-    wqkv_bf = torch.randn((5120, 2048), dtype=dtype, device=dev) * 0.02
-    wqkv_i8 = torch.randint(-64, 64, (2048, 5120), dtype=torch.int8, device=dev)
-    wqkv_sc = torch.full((5120,), 0.01, dtype=torch.float32, device=dev)
-    wo_bf = torch.randn((2048, 4096), dtype=dtype, device=dev) * 0.02
-    wo_i8 = torch.randint(-64, 64, (4096, 2048), dtype=torch.int8, device=dev)
-    wo_sc = torch.full((2048,), 0.01, dtype=torch.float32, device=dev)
+    print("\n=== [Gate G3-4] Pure-AIC INT8 Attention (#17+#18+#19) Parity & ACLGraph Microbench ===", flush=True)
+    torch.manual_seed(404)
+    wqkv_bf = (torch.randn((5120, 2048), dtype=torch.float32, device=dev) * 0.02).to(dtype).contiguous()
+    wqkv_sc = (wqkv_bf.float().abs().amax(dim=-1) / 127.0).clamp(min=1e-12)
+    wqkv_i8 = torch.round(wqkv_bf.float() / wqkv_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8).t().contiguous()
+    wo_bf = (torch.randn((2048, 4096), dtype=torch.float32, device=dev) * 0.02).to(dtype).contiguous()
+    wo_sc = (wo_bf.float().abs().amax(dim=-1) / 127.0).clamp(min=1e-12)
+    wo_i8 = torch.round(wo_bf.float() / wo_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8).t().contiguous()
+    gamma_pa = (torch.randn((H,), dtype=torch.float32, device=dev) * 0.2 + 1.0).to(dtype).contiguous()
 
     for bsz in (1, 2, 4):
-        x_bf = torch.randn((bsz, 2048), dtype=dtype, device=dev)
-        x_i8 = torch.randint(-64, 64, (bsz, 2048), dtype=torch.int8, device=dev)
-        x_sc = torch.full((bsz,), 0.01, dtype=torch.float32, device=dev)
-        ao_bf = torch.randn((bsz, 4096), dtype=dtype, device=dev)
+        x_bf = (torch.randn((bsz, 2048), dtype=torch.float32, device=dev) * 0.5).to(dtype).contiguous()
+        x_i8, x_sc = torch_npu.npu_dynamic_quant(x_bf)
+        ao_bf = (torch.randn((bsz, 4096), dtype=torch.float32, device=dev) * 0.5).to(dtype).contiguous()
+        res_pa = (torch.randn((bsz, 2048), dtype=torch.float32, device=dev) * 0.5).to(dtype).contiguous()
+        k_c1 = torch.zeros((bsz, 4, max_s, hd), dtype=dtype, device=dev)
+        v_c1 = torch.zeros((bsz, 4, max_s, hd), dtype=dtype, device=dev)
+        k_c2 = torch.zeros((bsz, 4, max_s, hd), dtype=dtype, device=dev)
+        v_c2 = torch.zeros((bsz, 4, max_s, hd), dtype=dtype, device=dev)
 
-        def run_wo_w8():
+        # Parity check #17 + #18 vs npu_quant_matmul + FusedQkNormRopeKvScatter
+        qkv_ref_bf = torch_npu.npu_quant_matmul(x_i8, wqkv_i8, wqkv_sc, pertoken_scale=x_sc, output_dtype=dtype)
+        q_ref_18 = qk_rope(qkv_ref_bf, qw, kw, cos_t, sin_t, pos_idx, k_c1, v_c1)
+        qkv_i32 = dense_i8(x_i8, wqkv_i8)
+        q_fus_18 = deq_qk_rope(qkv_i32, x_sc, wqkv_sc, qw, kw, cos_t, sin_t, pos_idx, k_c2, v_c2)
+        q18_l2 = ((q_fus_18.float() - q_ref_18.float()).norm() / q_ref_18.float().norm().clamp(min=1e-6)).item()
+        k18_l2 = ((k_c2[:, :, 17:18].float() - k_c1[:, :, 17:18].float()).norm() / k_c1[:, :, 17:18].float().norm().clamp(min=1e-6)).item()
+        v18_l2 = ((v_c2[:, :, 17:18].float() - v_c1[:, :, 17:18].float()).norm() / v_c1[:, :, 17:18].float().norm().clamp(min=1e-6)).item()
+        assert q18_l2 < 5e-3 and k18_l2 < 5e-3 and v18_l2 < 5e-3, f"#17+#18 parity failed at B={bsz}: {q18_l2},{k18_l2},{v18_l2}"
+
+        # Parity check #17 + #19 vs npu_quant_matmul + npu_add_rms_norm + npu_dynamic_quant
+        ao_i8, ao_sc = torch_npu.npu_dynamic_quant(ao_bf)
+        wo_ref_bf = torch_npu.npu_quant_matmul(ao_i8, wo_i8, wo_sc, pertoken_scale=ao_sc, output_dtype=dtype)
+        norm_r19, _, res_r19 = torch_npu.npu_add_rms_norm(wo_ref_bf, res_pa, gamma_pa, epsilon=1e-6)
+        wo_i32 = dense_i8(ao_i8, wo_i8)
+        norm_f19, res_f19, _, _ = deq_norm_dq(wo_i32, ao_sc, wo_sc, res_pa, gamma_pa)
+        n19_l2 = ((norm_f19.float() - norm_r19.float()).norm() / norm_r19.float().norm().clamp(min=1e-6)).item()
+        r19_l2 = ((res_f19.float() - res_r19.float()).norm() / res_r19.float().norm().clamp(min=1e-6)).item()
+        assert n19_l2 < 5e-3 and r19_l2 < 5e-3, f"#17+#19 parity failed at B={bsz}: {n19_l2},{r19_l2}"
+
+        # ACLGraph timings: BF16 full QKV+QKRope vs Pure-AIC INT8 (#17+#18), and BF16 full WO+AddNorm+DQ vs Pure-AIC (#17+#19)
+        def run_qkv_bf_chain():
+            return qk_rope(F.linear(x_bf, wqkv_bf), qw, kw, cos_t, sin_t, pos_idx, k_c1, v_c1)
+
+        def run_qkv_pure_aic():
+            return deq_qk_rope(dense_i8(x_i8, wqkv_i8), x_sc, wqkv_sc, qw, kw, cos_t, sin_t, pos_idx, k_c2, v_c2)
+
+        def run_wo_bf_chain():
+            return fused_norm_dq(F.linear(ao_bf, wo_bf), res_pa, gamma_pa)
+
+        def run_wo_pure_aic():
             q_o, sc_o = torch_npu.npu_dynamic_quant(ao_bf)
-            return torch_npu.npu_quant_matmul(q_o, wo_i8, wo_sc, pertoken_scale=sc_o, output_dtype=dtype)
+            return deq_norm_dq(dense_i8(q_o, wo_i8), sc_o, wo_sc, res_pa, gamma_pa)
 
-        t_qkv_bf = time_aclgraph(lambda: F.linear(x_bf, wqkv_bf))
-        t_qkv_w8 = time_aclgraph(lambda: torch_npu.npu_quant_matmul(x_i8, wqkv_i8, wqkv_sc, pertoken_scale=x_sc, output_dtype=dtype))
-        t_wo_bf = time_aclgraph(lambda: F.linear(ao_bf, wo_bf))
-        t_wo_w8 = time_aclgraph(run_wo_w8)
+        t_qkv_bf = time_aclgraph(run_qkv_bf_chain)
+        t_qkv_aic = time_aclgraph(run_qkv_pure_aic)
+        t_wo_bf = time_aclgraph(run_wo_bf_chain)
+        t_wo_aic = time_aclgraph(run_wo_pure_aic)
+        tot_save = ((t_qkv_bf - t_qkv_aic) + (t_wo_bf - t_wo_aic)) * 48 / 1000.0
         print(
-            f"  B={bsz} | QKV: BF16={t_qkv_bf:5.2f}us vs W8(0-q)={t_qkv_w8:5.2f}us (48L={(t_qkv_bf-t_qkv_w8)*48/1000:+.2f}ms) | "
-            f"WO: BF16={t_wo_bf:5.2f}us vs W8={t_wo_w8:5.2f}us",
+            f"  B={bsz} | QKV+RoPE: BF16={t_qkv_bf:5.2f}us -> PureAIC={t_qkv_aic:5.2f}us | "
+            f"WO+NormDQ: BF16={t_wo_bf:5.2f}us -> PureAIC={t_wo_aic:5.2f}us | "
+            f"48L Save={tot_save:+.2f}ms (L2={q18_l2:.1e}/{n19_l2:.1e})",
             flush=True,
         )
 
-    print("\n[PASS] ALL 16 Custom Ascend C Kernels (incl. Scenario-1 V2) compiled & verified!", flush=True)
+    print("\n[PASS] ALL 19 Custom Ascend C Kernels (incl. Scenario-1 V2 Round-2) compiled & verified!", flush=True)
     return 0
 
 
@@ -380,7 +428,7 @@ def main() -> int:
 
     compile_list = []
     task_map = {}
-    for op_name, _ in ALL_16_OPS:
+    for op_name, _ in ALL_19_OPS:
         src_task = ROOT / "csrc" / op_name
         dst_task = args.work_dir / "tasks" / "level2" / "Fusion" / op_name
         run_op_dir = args.work_dir / "runs" / "msopgen" / "lvl2" / "Fusion" / op_name
@@ -403,7 +451,7 @@ def main() -> int:
         batch_compile(compile_list)
 
     all_ok = True
-    for op_name, _ in ALL_16_OPS:
+    for op_name, _ in ALL_19_OPS:
         t = task_map[op_name]
         ok = bool(t.check_compile_success()[0])
         print(f"[build] COMPILE {op_name:<34}: {'PASS' if ok else 'FAIL'}", flush=True)
@@ -419,7 +467,7 @@ def main() -> int:
     opp_paths = []
     ld_paths = []
     ops_entries = []
-    for op_name, exports in ALL_16_OPS:
+    for op_name, exports in ALL_19_OPS:
         t = task_map[op_name]
         lib_path = str(Path(t.find_custom_lib_path(t.src_path)).resolve())
         ld_dir = str((Path(lib_path) / "op_api" / "lib").resolve())
@@ -458,7 +506,7 @@ def main() -> int:
         f'export MUSMITH_OPS_MANIFEST="{manifest_path}"\n',
         encoding="utf-8",
     )
-    print(f"[build] Wrote unified 16-op {manifest_path} and {env_sh}", flush=True)
+    print(f"[build] Wrote unified 19-op {manifest_path} and {env_sh}", flush=True)
 
     env = os.environ.copy()
     env["ASCEND_CUSTOM_OPP_PATH"] = opp_joined + (

@@ -26,13 +26,13 @@ class EngineConfig:
     use_aclgraph: bool = True
     attn_backend: str = "auto"         # "auto" | "fia" | "sdpa"
     moe_decode_impl: str = "cube_gmm"
-    quant: str = "bf16"                # "bf16" | "w8a8"
-    attn_quant: str = "bf16"           # "bf16" | "w8a8" (Scenario-1 V2 optional W8A8 Attention)
-    moe_grouped_min_b: int = 4         # Switch IndexedCubeGemv -> CompactGroupedCubeGemm at B >= threshold
+    quant: str = "bf16"                 # "bf16" | "w8a8"
+    attn_quant: str = "bf16"            # "bf16" | "qkv_w8a8" | "w8a8" (Pure-AIC INT8 Attention!)
+    moe_grouped_min_b: int = 0          # 0=auto (TP=1 W8A8 -> 2 [proven -1.06ms@B2, -2.15ms@B4]; TP>=2 BF16 -> 6)
     enable_cross_layer_fusion: bool = True
-    graph_unroll: int = 1              # Multi-step in-graph unroll (1 or 4) for zero Host loop bubbles!
-    in_graph_step_advance: bool = True # Keep token_ids/pos_index/mask/out_buf advance INSIDE ACLGraph!
-    spec_decode: str = "off"           # "off" | "ngram" (100% lossless Prompt-Lookup greedy verification)
+    graph_unroll: int = 1               # Multi-step in-graph unroll (requires in_graph_step_advance=True)
+    in_graph_step_advance: bool = False # Default False: async Host fill_+copy_ beat CANN scatter_+index_copy_ by 0.2ms!
+    spec_decode: str = "off"            # "off" | "ngram" (100% lossless Prompt-Lookup greedy verification)
     spec_k: int = 4                    # Draft lookahead K for lossless N-gram speculative decoding
     spec_ngram_size: int = 3           # Suffix N-gram match window for Prompt-Lookup drafting
 
@@ -96,6 +96,11 @@ class SpecializedEngine:
                 flush=True,
             )
 
+        resolved_grouped_min_b = (
+            int(engine_cfg.moe_grouped_min_b)
+            if int(engine_cfg.moe_grouped_min_b) > 0
+            else (2 if (engine_cfg.quant == "w8a8" and ctx.world_size == 1) else 6)
+        )
         self.model = Qwen3MoEModel(
             cfg=self.cfg,
             ctx=ctx,
@@ -105,7 +110,7 @@ class SpecializedEngine:
             moe_decode_impl=engine_cfg.moe_decode_impl,
             quant=engine_cfg.quant,
             attn_quant=engine_cfg.attn_quant,
-            moe_grouped_min_b=engine_cfg.moe_grouped_min_b,
+            moe_grouped_min_b=resolved_grouped_min_b,
             enable_cross_layer_fusion=engine_cfg.enable_cross_layer_fusion,
         )
 

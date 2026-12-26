@@ -51,13 +51,14 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
 
-    // Scenario-1 V2 (L2.3): 24-AIC Wave-Balanced Tiling!
-    // Old power-of-2 search picked tileN=512 (B=1 -> 32 tasks = 24+8) & tileN=1024 (B=2 -> 32 tasks = 24+8),
-    // leaving 16/24 AIC cores (67%) IDLE on Wave 2 across all 48 Down_proj layers!
-    // Picking 64-aligned wave-optimal tileN (e.g. N=2048 -> tileN=704 => 3 tiles: 704,704,640) yields:
-    //   B=1 (8 pairs):  8 * 3 = 24 tasks -> EXACT 1.000 wave on 24 AIC (100% util, -33% Down latency!)
-    //   B=2 (16 pairs): 16 * 3 = 48 tasks -> EXACT 2.000 waves on 24 AIC (1.45x faster critical path!)
-    //   B=4 (32 pairs): 32 * 3 = 96 tasks -> EXACT 4.000 waves on 24 AIC!
+    // Scenario-1 V2 Round-2 (L2.3): Exact Power-of-2 Wave-Balanced Tiling!
+    // Hardware audit on Ascend 910B2C proved non-power-of-2 tileN (e.g. 704 = 11*64) triggers a
+    // +0.22ms MatmulApiTiling baseN cliff. Restricting to EXACT power-of-2 divisors of N ({1024,512,256,128})
+    // while minimizing critical-path column work (waves * tileN) achieves ZERO tail tiles & optimal waves:
+    //   TP=1 GateUp (N=1536): tileN=512 -> 3 tiles -> 24/48/96 tasks (exact 1.0/2.0/4.0 waves!)
+    //   TP=1 Down   (N=2048): B=1 -> tileN=256 (64 tasks = 3 waves, critCols=768 vs V1 1024 = -25%!)
+    //                         B=2 -> tileN=512 (64 tasks = 3 waves, critCols=1536 vs V1 2048 = -25%!)
+    //                         B=4 -> tileN=256 (256 tasks = 11 waves, critCols=2816 vs 3072!)
     uint32_t orgM = std::max<uint32_t>(16U, aRows);
     uint32_t tileM = 16U;
 
@@ -65,50 +66,26 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
         uint32_t tileN;
         uint32_t nTiles;
         uint32_t waves;
-        double critCols;   // waves * tileN (critical-path column work per core!)
-        double waveUtil;
+        double critCols;
     };
-    CandTile cands[32];
+    CandTile cands[8];
     uint32_t numCands = 0U;
 
-    auto addCand = [&](uint32_t cN) {
-        if (cN < 64U || cN > N || (cN % 64U) != 0U) {
-            return;
+    const uint32_t pow2Cands[5] = {1024U, 512U, 256U, 128U, 64U};
+    for (uint32_t cN : pow2Cands) {
+        if (cN <= N && (N % cN) == 0U) {
+            uint32_t nt = N / cN;
+            uint32_t tasks = numPairs * nt;
+            uint32_t waves = (tasks + aicNum - 1U) / aicNum;
+            cands[numCands++] = {cN, nt, waves, static_cast<double>(waves) * static_cast<double>(cN)};
         }
-        uint32_t nt = (N + cN - 1U) / cN;
-        uint32_t rem = N - (nt - 1U) * cN;
-        if (rem < 64U || (rem % 32U) != 0U) {
-            return;
-        }
-        for (uint32_t i = 0; i < numCands; ++i) {
-            if (cands[i].tileN == cN) {
-                return;
-            }
-        }
-        if (numCands >= 32U) {
-            return;
-        }
-        uint32_t tasks = numPairs * nt;
-        uint32_t waves = (tasks + aicNum - 1U) / aicNum;
-        double util = static_cast<double>(tasks) / static_cast<double>(waves * aicNum);
-        cands[numCands++] = {cN, nt, waves, static_cast<double>(waves) * static_cast<double>(cN), util};
-    };
-
-    // Enumerate exact wave-matching nTiles (1..16) + standard power-of-2 fallbacks
-    for (uint32_t nt = 1U; nt <= 16U; ++nt) {
-        uint32_t cN = (((N + nt - 1U) / nt + 63U) / 64U) * 64U;
-        addCand(cN);
     }
-    addCand(1024U);
-    addCand(512U);
-    addCand(256U);
-    addCand(128U);
     if (numCands == 0U) {
         uint32_t fb = std::min<uint32_t>(128U, N);
         uint32_t nt = (N + fb - 1U) / fb;
         uint32_t tasks = numPairs * nt;
         uint32_t waves = (tasks + aicNum - 1U) / aicNum;
-        cands[numCands++] = {fb, nt, waves, static_cast<double>(waves) * static_cast<double>(fb), 1.0};
+        cands[numCands++] = {fb, nt, waves, static_cast<double>(waves) * static_cast<double>(fb)};
     }
 
     // Sort by minimal critical-path column work (waves * tileN), breaking ties by fewer waves (larger tileN)

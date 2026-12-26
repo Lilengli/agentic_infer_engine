@@ -304,16 +304,29 @@ class Qwen3MoELayer(nn.Module):
         """
         bsz = normed_in.shape[0]
 
-        # 1. Fused QKV projection (zero extra quant kernel when attn_quant='w8a8'!)
-        qkv = self._proj_qkv(normed_in, x_q=normed_q, x_sc=normed_scale)
-
-        # 2. QK-Norm + RoPE + Static KV Scatter
-        fused_qk_rope_kv = get_kernel("fused_qk_norm_rope_kv_scatter")
-        if fused_qk_rope_kv is not None and qkv.device.type == "npu" and qkv.dtype == torch.bfloat16:
+        # 1 + 2. Fused QKV projection + QK-Norm + RoPE + Static KV Scatter
+        # Scenario-1 V2 Round-2: Pure-AIC DenseCubeGemvInt8 + FusedDequantQkNormRopeKvScatter
+        # bypasses CANN npu_quant_matmul's M=1..4 cliff (24.4us -> ~8.5us) & halves WQKV HBM vs BF16!
+        dense_i8 = get_kernel("dense_cube_gemv_int8")
+        fused_deq_qk = get_kernel("fused_dequant_qk_norm_rope_kv_scatter")
+        if (
+            self.is_qkv_w8a8
+            and dense_i8 is not None
+            and fused_deq_qk is not None
+            and normed_q is not None
+            and normed_scale is not None
+            and normed_in.device.type == "npu"
+            and normed_in.dtype == torch.bfloat16
+            and bsz <= 16
+            and abs(self.eps - 1e-6) < 1e-9
+        ):
             k_cache = kv_cache.k_cache[self.layer_idx, :bsz]
             v_cache = kv_cache.v_cache[self.layer_idx, :bsz]
-            q = fused_qk_rope_kv(
-                qkv.view(bsz, -1),
+            qkv_i32 = dense_i8(normed_q.view(bsz, -1), self.wqkv_i8)
+            q = fused_deq_qk(
+                qkv_i32,
+                normed_scale.view(bsz),
+                self.wqkv_scale,
                 self.q_norm_weight,
                 self.k_norm_weight,
                 cos_table,
@@ -323,14 +336,30 @@ class Qwen3MoELayer(nn.Module):
                 v_cache,
             )
         else:
-            q, k, v = torch.split(qkv, [self.q_local_dim, self.kv_local_dim, self.kv_local_dim], dim=-1)
-            q = rms_norm(q.view(bsz, 1, self.local_q_heads, self.head_dim), self.q_norm_weight, self.eps).transpose(1, 2)
-            k = rms_norm(k.view(bsz, 1, self.local_kv_heads, self.head_dim), self.k_norm_weight, self.eps).transpose(1, 2)
-            v = v.view(bsz, 1, self.local_kv_heads, self.head_dim).transpose(1, 2)
-            q, k = apply_rotary_pos_emb(q, k, cos, sin)
-            k_cache, v_cache = kv_cache.update_decode_static(self.layer_idx, k, v, pos_index, bsz=bsz)
+            qkv = self._proj_qkv(normed_in, x_q=normed_q, x_sc=normed_scale)
+            fused_qk_rope_kv = get_kernel("fused_qk_norm_rope_kv_scatter")
+            if fused_qk_rope_kv is not None and qkv.device.type == "npu" and qkv.dtype == torch.bfloat16:
+                k_cache = kv_cache.k_cache[self.layer_idx, :bsz]
+                v_cache = kv_cache.v_cache[self.layer_idx, :bsz]
+                q = fused_qk_rope_kv(
+                    qkv.view(bsz, -1),
+                    self.q_norm_weight,
+                    self.k_norm_weight,
+                    cos_table,
+                    sin_table,
+                    pos_index,
+                    k_cache,
+                    v_cache,
+                )
+            else:
+                q, k, v = torch.split(qkv, [self.q_local_dim, self.kv_local_dim, self.kv_local_dim], dim=-1)
+                q = rms_norm(q.view(bsz, 1, self.local_q_heads, self.head_dim), self.q_norm_weight, self.eps).transpose(1, 2)
+                k = rms_norm(k.view(bsz, 1, self.local_kv_heads, self.head_dim), self.k_norm_weight, self.eps).transpose(1, 2)
+                v = v.view(bsz, 1, self.local_kv_heads, self.head_dim).transpose(1, 2)
+                q, k = apply_rotary_pos_emb(q, k, cos, sin)
+                k_cache, v_cache = kv_cache.update_decode_static(self.layer_idx, k, v, pos_index, bsz=bsz)
 
-        # 3. Decode Attention + O Proj (TP=1: zero AllReduce!)
+        # 3 + 4. Decode Attention + O Proj + Post-Attn Add + RMSNorm + Per-Token DynQuant
         attn_out = decode_attention(
             q,
             k_cache,
@@ -344,29 +373,49 @@ class Qwen3MoELayer(nn.Module):
             kv_window=kv_window,
         )
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, 1, self.q_local_dim)
-        attn_out = self._proj_o(attn_out)
 
-        # 4. Fused Post-Attn Add + RMSNorm + Per-Token DynQuant (2 ops -> 1 op!)
-        fused_norm_dq = get_kernel("fused_add_rms_norm_dyn_quant")
+        fused_deq_norm_dq = get_kernel("fused_dequant_add_rms_norm_dyn_quant")
         if (
-            fused_norm_dq is not None
+            self.is_o_w8a8
+            and dense_i8 is not None
+            and fused_deq_norm_dq is not None
             and attn_out.device.type == "npu"
             and attn_out.dtype == torch.bfloat16
+            and bsz <= 16
             and abs(self.eps - 1e-6) < 1e-9
-            and self.cfg.hidden_size <= 4096
+            and self.cfg.hidden_size <= 3072
         ):
-            normed_moe_2d, res_2d, moe_xq, moe_xsc = fused_norm_dq(
-                attn_out.view(bsz, -1),
+            ao_q, ao_sc = dynamic_quant_per_token(attn_out.view(bsz, -1))
+            wo_i32 = dense_i8(ao_q, self.wo_i8)
+            normed_moe_2d, res_2d, moe_xq, moe_xsc = fused_deq_norm_dq(
+                wo_i32,
+                ao_sc.view(bsz),
+                self.wo_scale,
                 residual.view(bsz, -1),
                 self.post_attention_layernorm_weight,
             )
         else:
-            normed_moe_3d, res_3d = fused_add_rms_norm(
-                attn_out, residual, self.post_attention_layernorm_weight, self.eps
-            )
-            normed_moe_2d = normed_moe_3d.view(bsz, -1)
-            res_2d = res_3d.view(bsz, -1)
-            moe_xq, moe_xsc = dynamic_quant_per_token(normed_moe_2d)
+            attn_out = self._proj_o(attn_out)
+            fused_norm_dq = get_kernel("fused_add_rms_norm_dyn_quant")
+            if (
+                fused_norm_dq is not None
+                and attn_out.device.type == "npu"
+                and attn_out.dtype == torch.bfloat16
+                and abs(self.eps - 1e-6) < 1e-9
+                and self.cfg.hidden_size <= 4096
+            ):
+                normed_moe_2d, res_2d, moe_xq, moe_xsc = fused_norm_dq(
+                    attn_out.view(bsz, -1),
+                    residual.view(bsz, -1),
+                    self.post_attention_layernorm_weight,
+                )
+            else:
+                normed_moe_3d, res_3d = fused_add_rms_norm(
+                    attn_out, residual, self.post_attention_layernorm_weight, self.eps
+                )
+                normed_moe_2d = normed_moe_3d.view(bsz, -1)
+                res_2d = res_3d.view(bsz, -1)
+                moe_xq, moe_xsc = dynamic_quant_per_token(normed_moe_2d)
 
         # 5. Cross-Layer Fused MoE Tail + Next Layer ResidualAdd + InputRMSNorm + DynQuant (3 ops -> 1 op!)
         next_norm_2d, new_res_2d, next_q, next_sc = self.moe.forward_decode_w8a8_fused_cross_layer(
