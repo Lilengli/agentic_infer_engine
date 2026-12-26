@@ -186,19 +186,23 @@ extern "C" __global__ __aicore__ void fused_dequant_gather_add_rms_norm(
 
         // 2. Double-buffered K-expert dequant + weighted accumulate straight onto residual!
         //    Prefetch k=0 before loop, then overlap MTE2(k+1) with Vector(k).
-        auto enqueueExpert = [&](uint32_t kIdx) {
+        //    (Inlined directly without C++ lambda because bisheng defaults lambdas to __host__!)
+        {
             LocalTensor<int32_t> dnIn = dnQueue.AllocTensor<int32_t>();
             LocalTensor<float> wsIn = wsQueue.AllocTensor<float>();
-            DataCopy(dnIn, dnGm[static_cast<uint64_t>(gRowCache[kIdx]) * H], H);
-            DataCopy(wsIn, wsGm[static_cast<uint64_t>(expCache[kIdx]) * H], H);
+            DataCopy(dnIn, dnGm[static_cast<uint64_t>(gRowCache[0U]) * H], H);
+            DataCopy(wsIn, wsGm[static_cast<uint64_t>(expCache[0U]) * H], H);
             dnQueue.EnQue(dnIn);
             wsQueue.EnQue(wsIn);
-        };
-
-        enqueueExpert(0U);
+        }
         for (uint32_t k = 0; k < K; ++k) {
             if (k + 1U < K) {
-                enqueueExpert(k + 1U);
+                LocalTensor<int32_t> dnIn = dnQueue.AllocTensor<int32_t>();
+                LocalTensor<float> wsIn = wsQueue.AllocTensor<float>();
+                DataCopy(dnIn, dnGm[static_cast<uint64_t>(gRowCache[k + 1U]) * H], H);
+                DataCopy(wsIn, wsGm[static_cast<uint64_t>(expCache[k + 1U]) * H], H);
+                dnQueue.EnQue(dnIn);
+                wsQueue.EnQue(wsIn);
             }
             LocalTensor<int32_t> dnReady = dnQueue.DeQue<int32_t>();
             LocalTensor<float> wsReady = wsQueue.DeQue<float>();
