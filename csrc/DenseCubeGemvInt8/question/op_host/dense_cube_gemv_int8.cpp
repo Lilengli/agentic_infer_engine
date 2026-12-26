@@ -36,9 +36,12 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
 
     uint32_t M = static_cast<uint32_t>(aS.GetDim(0));
     uint32_t K = static_cast<uint32_t>(aS.GetDim(1));
-    uint32_t N = static_cast<uint32_t>(bS.GetDim(1));
+    // b is stored [N, K] (K-contiguous, isTrans=true) so EVERY tileN slice [tileN, K] is ONE
+    // 100%-contiguous zero-stride HBM burst (512 KB linear stream per AIC core on WQKV & WO)!
+    uint32_t N = static_cast<uint32_t>(bS.GetDim(0));
+    uint32_t bK = static_cast<uint32_t>(bS.GetDim(1));
 
-    if (M == 0U || K == 0U || N == 0U) {
+    if (M == 0U || K == 0U || N == 0U || bK != K) {
         return ge::GRAPH_FAILED;
     }
 
@@ -94,8 +97,8 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     bool tilingOk = false;
     for (uint32_t i = 0; i < numCands; ++i) {
         matmul_tiling::MatmulApiTiling cubeTiling(ascendcPlatform);
-        cubeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_INT8);
-        cubeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_INT8);
+        cubeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_INT8, false);
+        cubeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_INT8, true);
         cubeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_INT32);
         cubeTiling.SetOrgShape(orgM, N, K);
         cubeTiling.SetShape(tileM, cands[i].tileN, K);

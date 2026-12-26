@@ -23,8 +23,8 @@ extern "C" __global__ __aicore__ void dense_cube_gemv_int8(
     GET_TILING_DATA(t, tiling);
 
     TPipe pipe;
-    using AType = matmul::MatmulType<TPosition::GM, CubeFormat::ND, int8_t>;
-    using BType = matmul::MatmulType<TPosition::GM, CubeFormat::ND, int8_t>;
+    using AType = matmul::MatmulType<TPosition::GM, CubeFormat::ND, int8_t, false>;
+    using BType = matmul::MatmulType<TPosition::GM, CubeFormat::ND, int8_t, true>;
     using CType = matmul::MatmulType<TPosition::GM, CubeFormat::ND, int32_t>;
     using BiasType = matmul::MatmulType<TPosition::GM, CubeFormat::ND, int32_t>;
     matmul::Matmul<AType, BType, CType, BiasType, CFG_MDL> mm;
@@ -37,7 +37,8 @@ extern "C" __global__ __aicore__ void dense_cube_gemv_int8(
         GlobalTensor<int32_t> cGm;
 
         aGm.SetGlobalBuffer((__gm__ int8_t *)a, static_cast<uint64_t>(t.M) * t.K);
-        bGm.SetGlobalBuffer((__gm__ int8_t *)b, static_cast<uint64_t>(t.K) * t.N);
+        // bGm is [N, K] row-major (K-contiguous): tile [curN, K] starts at nOff * K with ZERO HBM stride!
+        bGm.SetGlobalBuffer((__gm__ int8_t *)b, static_cast<uint64_t>(t.N) * t.K);
         cGm.SetGlobalBuffer((__gm__ int32_t *)c, static_cast<uint64_t>(t.M) * t.N);
 
         uint32_t tileM = t.tileM;
@@ -55,7 +56,7 @@ extern "C" __global__ __aicore__ void dense_cube_gemv_int8(
 
             mm.SetTail(curM, curN, t.K);
             mm.SetTensorA(aGm[static_cast<uint64_t>(mOff) * t.K]);
-            mm.SetTensorB(bGm[nOff]);
+            mm.SetTensorB(bGm[static_cast<uint64_t>(nOff) * t.K], true);
             mm.IterateAll(cGm[static_cast<uint64_t>(mOff) * t.N + nOff]);
         }
     }

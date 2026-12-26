@@ -67,11 +67,12 @@ class Qwen3MoELayer(nn.Module):
             torch.empty(cfg.hidden_size, dtype=dtype, device=dev), requires_grad=False
         )
 
-        # Attention QKV & O projections (bf16 | qkv_w8a8 [0-extra-quant!] | w8a8)
+        # Attention QKV & O projections (bf16 | qkv_w8a8 | w8a8)
+        # INT8 attention weights are stored [N, K] (K-contiguous, ZERO HBM stride in DenseCubeGemvInt8!)
         qkv_out_dim = self.q_local_dim + 2 * self.kv_local_dim
         if self.is_qkv_w8a8:
             self.register_buffer(
-                "wqkv_i8", torch.empty((cfg.hidden_size, qkv_out_dim), dtype=torch.int8, device=dev)
+                "wqkv_i8", torch.empty((qkv_out_dim, cfg.hidden_size), dtype=torch.int8, device=dev)
             )
             self.register_buffer(
                 "wqkv_scale", torch.empty((qkv_out_dim,), dtype=torch.float32, device=dev)
@@ -83,7 +84,7 @@ class Qwen3MoELayer(nn.Module):
             )
         if self.is_o_w8a8:
             self.register_buffer(
-                "wo_i8", torch.empty((self.q_local_dim, cfg.hidden_size), dtype=torch.int8, device=dev)
+                "wo_i8", torch.empty((cfg.hidden_size, self.q_local_dim), dtype=torch.int8, device=dev)
             )
             self.register_buffer(
                 "wo_scale", torch.empty((cfg.hidden_size,), dtype=torch.float32, device=dev)
@@ -125,7 +126,7 @@ class Qwen3MoELayer(nn.Module):
         if self.is_qkv_w8a8:
             if x_q is None or x_sc is None:
                 x_q, x_sc = dynamic_quant_per_token(x)
-            return quant_linear(x_q, x_sc, self.wqkv_i8, self.wqkv_scale, x.dtype).view(
+            return quant_linear(x_q, x_sc, self.wqkv_i8, self.wqkv_scale, x.dtype, weight_nk=True).view(
                 *x.shape[:-1], -1
             )
         return F.linear(x, self.wqkv)
@@ -133,7 +134,7 @@ class Qwen3MoELayer(nn.Module):
     def _proj_o(self, x: torch.Tensor) -> torch.Tensor:
         if self.is_o_w8a8:
             x_q, x_sc = dynamic_quant_per_token(x)
-            return quant_linear(x_q, x_sc, self.wo_i8, self.wo_scale, x.dtype)
+            return quant_linear(x_q, x_sc, self.wo_i8, self.wo_scale, x.dtype, weight_nk=True)
         return F.linear(x, self.wo)
 
     def forward_prefill(

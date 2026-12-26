@@ -54,7 +54,6 @@ SCENARIO1_V2_OPS = {
     "IndexedCubeGemv",
     "IndexedCubeGemvInt8",
     "DenseCubeGemvInt8",
-    "FusedDequantQkNormRopeKvScatter",
     "FusedDequantAddRmsNormDynQuant",
 }
 
@@ -308,16 +307,16 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
         )
 
     # ------------------------------------------------------------------
-    # 4. Verify & Benchmark Pure-AIC INT8 Attention (#17 DenseCubeGemvInt8 + #18 + #19) vs BF16 & CANN W8A8!
+    # 4. Verify & Benchmark Zero-Stride [N,K] Pure-AIC INT8 Attention (#17+#18+#19) vs BF16!
     # ------------------------------------------------------------------
-    print("\n=== [Gate G3-4] Pure-AIC INT8 Attention (#17+#18+#19) Parity & ACLGraph Microbench ===", flush=True)
+    print("\n=== [Gate G3-4] Zero-Stride [N,K] Pure-AIC INT8 Attention (#17+#18+#19) Parity & Microbench ===", flush=True)
     torch.manual_seed(404)
     wqkv_bf = (torch.randn((5120, 2048), dtype=torch.float32, device=dev) * 0.02).to(dtype).contiguous()
     wqkv_sc = (wqkv_bf.float().abs().amax(dim=-1) / 127.0).clamp(min=1e-12)
-    wqkv_i8 = torch.round(wqkv_bf.float() / wqkv_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8).t().contiguous()
+    wqkv_i8_nk = torch.round(wqkv_bf.float() / wqkv_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8).contiguous()
     wo_bf = (torch.randn((2048, 4096), dtype=torch.float32, device=dev) * 0.02).to(dtype).contiguous()
     wo_sc = (wo_bf.float().abs().amax(dim=-1) / 127.0).clamp(min=1e-12)
-    wo_i8 = torch.round(wo_bf.float() / wo_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8).t().contiguous()
+    wo_i8_nk = torch.round(wo_bf.float() / wo_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8).contiguous()
     gamma_pa = (torch.randn((H,), dtype=torch.float32, device=dev) * 0.2 + 1.0).to(dtype).contiguous()
 
     for bsz in (1, 2, 4):
@@ -330,39 +329,42 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
         k_c2 = torch.zeros((bsz, 4, max_s, hd), dtype=dtype, device=dev)
         v_c2 = torch.zeros((bsz, 4, max_s, hd), dtype=dtype, device=dev)
 
-        # Parity check #17 + #18 vs npu_quant_matmul + FusedQkNormRopeKvScatter
-        qkv_ref_bf = torch_npu.npu_quant_matmul(x_i8, wqkv_i8, wqkv_sc, pertoken_scale=x_sc, output_dtype=dtype)
+        # Parity check #17 [N,K] + #18 vs npu_quant_matmul(w.t()) + FusedQkNormRopeKvScatter
+        qkv_ref_bf = torch_npu.npu_quant_matmul(x_i8, wqkv_i8_nk.t(), wqkv_sc, pertoken_scale=x_sc, output_dtype=dtype)
         q_ref_18 = qk_rope(qkv_ref_bf, qw, kw, cos_t, sin_t, pos_idx, k_c1, v_c1)
-        qkv_i32 = dense_i8(x_i8, wqkv_i8)
+        qkv_i32 = dense_i8(x_i8, wqkv_i8_nk)
         q_fus_18 = deq_qk_rope(qkv_i32, x_sc, wqkv_sc, qw, kw, cos_t, sin_t, pos_idx, k_c2, v_c2)
         q18_l2 = ((q_fus_18.float() - q_ref_18.float()).norm() / q_ref_18.float().norm().clamp(min=1e-6)).item()
         k18_l2 = ((k_c2[:, :, 17:18].float() - k_c1[:, :, 17:18].float()).norm() / k_c1[:, :, 17:18].float().norm().clamp(min=1e-6)).item()
         v18_l2 = ((v_c2[:, :, 17:18].float() - v_c1[:, :, 17:18].float()).norm() / v_c1[:, :, 17:18].float().norm().clamp(min=1e-6)).item()
         assert q18_l2 < 5e-3 and k18_l2 < 5e-3 and v18_l2 < 5e-3, f"#17+#18 parity failed at B={bsz}: {q18_l2},{k18_l2},{v18_l2}"
 
-        # Parity check #17 + #19 vs npu_quant_matmul + npu_add_rms_norm + npu_dynamic_quant
+        # Parity check #17 [N,K] + #19 vs npu_quant_matmul(w.t()) + npu_add_rms_norm
         ao_i8, ao_sc = torch_npu.npu_dynamic_quant(ao_bf)
-        wo_ref_bf = torch_npu.npu_quant_matmul(ao_i8, wo_i8, wo_sc, pertoken_scale=ao_sc, output_dtype=dtype)
+        wo_ref_bf = torch_npu.npu_quant_matmul(ao_i8, wo_i8_nk.t(), wo_sc, pertoken_scale=ao_sc, output_dtype=dtype)
         norm_r19, _, res_r19 = torch_npu.npu_add_rms_norm(wo_ref_bf, res_pa, gamma_pa, epsilon=1e-6)
-        wo_i32 = dense_i8(ao_i8, wo_i8)
+        wo_i32 = dense_i8(ao_i8, wo_i8_nk)
         norm_f19, res_f19, _, _ = deq_norm_dq(wo_i32, ao_sc, wo_sc, res_pa, gamma_pa)
         n19_l2 = ((norm_f19.float() - norm_r19.float()).norm() / norm_r19.float().norm().clamp(min=1e-6)).item()
         r19_l2 = ((res_f19.float() - res_r19.float()).norm() / res_r19.float().norm().clamp(min=1e-6)).item()
         assert n19_l2 < 5e-3 and r19_l2 < 5e-3, f"#17+#19 parity failed at B={bsz}: {n19_l2},{r19_l2}"
 
-        # ACLGraph timings: BF16 full QKV+QKRope vs Pure-AIC INT8 (#17+#18), and BF16 full WO+AddNorm+DQ vs Pure-AIC (#17+#19)
+        # Standalone Pure-AIC GEMV speed + full chain comparison!
+        t_qkv_gemv = time_aclgraph(lambda: dense_i8(x_i8, wqkv_i8_nk))
+        t_wo_gemv = time_aclgraph(lambda: dense_i8(ao_i8, wo_i8_nk))
+
         def run_qkv_bf_chain():
             return qk_rope(F.linear(x_bf, wqkv_bf), qw, kw, cos_t, sin_t, pos_idx, k_c1, v_c1)
 
         def run_qkv_pure_aic():
-            return deq_qk_rope(dense_i8(x_i8, wqkv_i8), x_sc, wqkv_sc, qw, kw, cos_t, sin_t, pos_idx, k_c2, v_c2)
+            return deq_qk_rope(dense_i8(x_i8, wqkv_i8_nk), x_sc, wqkv_sc, qw, kw, cos_t, sin_t, pos_idx, k_c2, v_c2)
 
         def run_wo_bf_chain():
             return fused_norm_dq(F.linear(ao_bf, wo_bf), res_pa, gamma_pa)
 
         def run_wo_pure_aic():
             q_o, sc_o = torch_npu.npu_dynamic_quant(ao_bf)
-            return deq_norm_dq(dense_i8(q_o, wo_i8), sc_o, wo_sc, res_pa, gamma_pa)
+            return deq_norm_dq(dense_i8(q_o, wo_i8_nk), sc_o, wo_sc, res_pa, gamma_pa)
 
         t_qkv_bf = time_aclgraph(run_qkv_bf_chain)
         t_qkv_aic = time_aclgraph(run_qkv_pure_aic)
@@ -370,9 +372,9 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
         t_wo_aic = time_aclgraph(run_wo_pure_aic)
         tot_save = ((t_qkv_bf - t_qkv_aic) + (t_wo_bf - t_wo_aic)) * 48 / 1000.0
         print(
-            f"  B={bsz} | QKV+RoPE: BF16={t_qkv_bf:5.2f}us -> PureAIC={t_qkv_aic:5.2f}us | "
-            f"WO+NormDQ: BF16={t_wo_bf:5.2f}us -> PureAIC={t_wo_aic:5.2f}us | "
-            f"48L Save={tot_save:+.2f}ms (L2={q18_l2:.1e}/{n19_l2:.1e})",
+            f"  B={bsz} | GEMV_NK(QKV={t_qkv_gemv:4.1f}us, WO={t_wo_gemv:4.1f}us) | "
+            f"QKV+RoPE: {t_qkv_bf:5.2f}->{t_qkv_aic:5.2f}us | "
+            f"WO+NormDQ: {t_wo_bf:5.2f}->{t_wo_aic:5.2f}us | 48L Save={tot_save:+.2f}ms",
             flush=True,
         )
 

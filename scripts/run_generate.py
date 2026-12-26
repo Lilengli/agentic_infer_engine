@@ -91,7 +91,8 @@ def main() -> int:
         print("-" * 64)
 
     for bsz in batch_sizes:
-        # Deterministic synthetic prompt IDs in valid vocab range
+        # Deterministic synthetic prompt IDs in valid vocab range (reproducible A/B MoE routing!)
+        torch.manual_seed(42 + bsz)
         synth_ids = torch.randint(100, 10000, (bsz, args.prompt_len), dtype=torch.int64)
         # Warmup (also captures exact-batch ACLGraph for B)
         _ = engine.generate(synth_ids, max_new_tokens=8, stop_on_eos=False)

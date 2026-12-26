@@ -51,69 +51,33 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
 
-    // Scenario-1 V2 Round-2 (L2.3): Exact Power-of-2 Wave-Balanced Tiling!
-    // Hardware audit on Ascend 910B2C proved non-power-of-2 tileN (704 = 11*64) triggers a MatmulApiTiling
-    // baseN cliff (+0.15ms on 2-Card BF16). Exact power-of-2 divisors of N minimize waves * tileN cleanly:
-    //   TP=2 GateUp (N=768):  tileN=256 -> 3 tiles -> 24/48/96 tasks (exact 1.0/2.0/4.0 waves!)
-    //   TP=2 Down   (N=2048): B=1 -> tileN=256 (critCols=768 vs V1 1024 = -25%!)
-    //                         B=2 -> tileN=512 (critCols=1536 vs V1 2048 = -25%!)
+    // Scenario-1 V2 Round-3 (L2.3): Largest Power-of-2 HBM-Burst Tiling!
+    // Real 910B2C benchmarks proved [K,N] row-major GEMV requires widest contiguous row burst
+    // (tileN=512@B1, 1024@B2,4 beat tileN=256 by -0.38ms@B1 and -2.13ms@B4 on 2-Card BF16!).
     uint32_t orgM = std::max<uint32_t>(16U, aRows);
     uint32_t tileM = 16U;
 
-    struct CandTile {
-        uint32_t tileN;
-        uint32_t nTiles;
-        uint32_t waves;
-        double critCols;
-    };
-    CandTile cands[8];
-    uint32_t numCands = 0U;
-
-    const uint32_t pow2Cands[5] = {1024U, 512U, 256U, 128U, 64U};
-    for (uint32_t cN : pow2Cands) {
+    uint32_t tileN = std::min<uint32_t>(128U, N);
+    const uint32_t candTileN[4] = {1024U, 512U, 256U, 128U};
+    for (uint32_t cN : candTileN) {
         if (cN <= N && (N % cN) == 0U) {
             uint32_t nt = N / cN;
-            uint32_t tasks = numPairs * nt;
-            uint32_t waves = (tasks + aicNum - 1U) / aicNum;
-            cands[numCands++] = {cN, nt, waves, static_cast<double>(waves) * static_cast<double>(cN)};
+            if (numPairs * nt >= aicNum) {
+                tileN = cN;
+                break;
+            }
         }
-    }
-    if (numCands == 0U) {
-        uint32_t fb = std::min<uint32_t>(128U, N);
-        uint32_t nt = (N + fb - 1U) / fb;
-        uint32_t tasks = numPairs * nt;
-        uint32_t waves = (tasks + aicNum - 1U) / aicNum;
-        cands[numCands++] = {fb, nt, waves, static_cast<double>(waves) * static_cast<double>(fb)};
     }
 
-    std::sort(cands, cands + numCands, [](const CandTile &a, const CandTile &b) {
-        if (a.critCols != b.critCols) {
-            return a.critCols < b.critCols;
-        }
-        if (a.waves != b.waves) {
-            return a.waves < b.waves;
-        }
-        return a.tileN > b.tileN;
-    });
-
-    uint32_t tileN = cands[0].tileN;
-    bool tilingOk = false;
-    for (uint32_t i = 0; i < numCands; ++i) {
-        matmul_tiling::MatmulApiTiling cubeTiling(ascendcPlatform);
-        cubeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_BF16);
-        cubeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_BF16);
-        cubeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_BF16);
-        cubeTiling.SetOrgShape(orgM, N, K);
-        cubeTiling.SetShape(tileM, cands[i].tileN, K);
-        cubeTiling.SetBias(false);
-        cubeTiling.SetBufferSpace(-1, -1, -1);
-        if (cubeTiling.GetTiling(tiling.cubeTilingData) != -1) {
-            tileN = cands[i].tileN;
-            tilingOk = true;
-            break;
-        }
-    }
-    if (!tilingOk) {
+    matmul_tiling::MatmulApiTiling cubeTiling(ascendcPlatform);
+    cubeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_BF16);
+    cubeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_BF16);
+    cubeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_BF16);
+    cubeTiling.SetOrgShape(orgM, N, K);
+    cubeTiling.SetShape(tileM, tileN, K);
+    cubeTiling.SetBias(false);
+    cubeTiling.SetBufferSpace(-1, -1, -1);
+    if (cubeTiling.GetTiling(tiling.cubeTilingData) == -1) {
         return ge::GRAPH_FAILED;
     }
 

@@ -75,6 +75,14 @@ def _quantize_nk_to_kn_int8(w_nk: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     return w_i8.transpose(0, 1).contiguous(), scale.contiguous()
 
 
+def _quantize_nk_to_nk_int8(w_nk: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-output-channel symmetric INT8 quantization keeping K-contiguous [N, K] layout (zero HBM stride!)."""
+    wf = w_nk.float()
+    scale = (wf.abs().amax(dim=-1) / 127.0).clamp(min=1e-8)
+    w_i8 = torch.round(wf / scale.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+    return w_i8.contiguous(), scale.contiguous()
+
+
 def load_qwen3_moe_weights(
     model,
     model_dir: str | Path,
@@ -145,25 +153,25 @@ def load_qwen3_moe_weights(
                 w = w.float() * sc
             return w
 
-        def _load_row_i8(base_key: str, s: int, e: int) -> tuple[torch.Tensor, torch.Tensor]:
+        def _load_row_i8_nk(base_key: str, s: int, e: int) -> tuple[torch.Tensor, torch.Tensor]:
             w = reader.get_row_slice(f"{base_key}.weight", s, e)
             if w.dtype == torch.int8 and reader.has(f"{base_key}.weight_scale"):
                 sc = reader.get_row_slice(f"{base_key}.weight_scale", s, e).float().reshape(-1)
-                return w.transpose(0, 1).contiguous(), sc.contiguous()
-            return _quantize_nk_to_kn_int8(w)
+                return w.contiguous(), sc.contiguous()
+            return _quantize_nk_to_nk_int8(w)
 
-        def _load_col_i8(base_key: str, s: int, e: int) -> tuple[torch.Tensor, torch.Tensor]:
+        def _load_col_i8_nk(base_key: str, s: int, e: int) -> tuple[torch.Tensor, torch.Tensor]:
             w = reader.get_col_slice(f"{base_key}.weight", s, e)
             if w.dtype == torch.int8 and reader.has(f"{base_key}.weight_scale"):
                 sc = reader.get_tensor(f"{base_key}.weight_scale").float().reshape(-1)
-                return w.transpose(0, 1).contiguous(), sc.contiguous()
-            return _quantize_nk_to_kn_int8(w)
+                return w.contiguous(), sc.contiguous()
+            return _quantize_nk_to_nk_int8(w)
 
         if is_qkv_w8a8:
-            q_i8, q_sc = _load_row_i8(f"{prefix}.self_attn.q_proj", q_s, q_e)
-            k_i8, k_sc = _load_row_i8(f"{prefix}.self_attn.k_proj", kv_s, kv_e)
-            v_i8, v_sc = _load_row_i8(f"{prefix}.self_attn.v_proj", kv_s, kv_e)
-            layer.wqkv_i8.copy_(torch.cat([q_i8, k_i8, v_i8], dim=1).contiguous().to(device=dev))
+            q_i8, q_sc = _load_row_i8_nk(f"{prefix}.self_attn.q_proj", q_s, q_e)
+            k_i8, k_sc = _load_row_i8_nk(f"{prefix}.self_attn.k_proj", kv_s, kv_e)
+            v_i8, v_sc = _load_row_i8_nk(f"{prefix}.self_attn.v_proj", kv_s, kv_e)
+            layer.wqkv_i8.copy_(torch.cat([q_i8, k_i8, v_i8], dim=0).contiguous().to(device=dev))
             layer.wqkv_scale.copy_(torch.cat([q_sc, k_sc, v_sc], dim=0).contiguous().to(device=dev))
         else:
             wq = _load_row_bf16(f"{prefix}.self_attn.q_proj", q_s, q_e)
@@ -172,7 +180,7 @@ def load_qwen3_moe_weights(
             layer.wqkv.copy_(torch.cat([wq, wk, wv], dim=0).to(dtype=dtype, device=dev))
 
         if is_o_w8a8:
-            wo_i8, wo_sc = _load_col_i8(f"{prefix}.self_attn.o_proj", q_s, q_e)
+            wo_i8, wo_sc = _load_col_i8_nk(f"{prefix}.self_attn.o_proj", q_s, q_e)
             layer.wo_i8.copy_(wo_i8.to(device=dev))
             layer.wo_scale.copy_(wo_sc.to(device=dev))
         else:

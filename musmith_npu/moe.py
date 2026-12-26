@@ -74,19 +74,21 @@ def quant_linear(
     w_i8: torch.Tensor,
     w_sc: torch.Tensor,
     out_dtype: torch.dtype,
+    weight_nk: bool = False,
 ) -> torch.Tensor:
-    """W8A8 Linear: x_q [..., K] int8, x_sc [...] fp32, w_i8 [K, N] int8, w_sc [N] fp32 -> [..., N] out_dtype."""
+    """W8A8 Linear: x_q [..., K] int8, x_sc [...] fp32, w_i8 ([N, K] if weight_nk else [K, N]) int8, w_sc [N] fp32."""
     orig_shape = x_q.shape[:-1]
     k_dim = x_q.shape[-1]
-    n_dim = w_i8.shape[1]
+    w_kn = w_i8.t() if weight_nk else w_i8
+    n_dim = w_kn.shape[1]
     xq_2d = x_q.reshape(-1, k_dim)
     xsc_1d = x_sc.reshape(-1)
     if HAS_TORCH_NPU and x_q.device.type == "npu" and hasattr(torch_npu, "npu_quant_matmul"):
         y = torch_npu.npu_quant_matmul(
-            xq_2d, w_i8, w_sc, pertoken_scale=xsc_1d, output_dtype=out_dtype
+            xq_2d, w_kn, w_sc, pertoken_scale=xsc_1d, output_dtype=out_dtype
         )
         return y.view(*orig_shape, n_dim)
-    y = (xq_2d.float() @ w_i8.float()) * w_sc.unsqueeze(0) * xsc_1d.unsqueeze(-1)
+    y = (xq_2d.float() @ w_kn.float()) * w_sc.unsqueeze(0) * xsc_1d.unsqueeze(-1)
     return y.to(out_dtype).view(*orig_shape, n_dim)
 
 

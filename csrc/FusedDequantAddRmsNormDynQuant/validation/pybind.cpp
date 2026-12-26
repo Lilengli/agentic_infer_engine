@@ -304,7 +304,7 @@ std::vector<at::Tensor> fused_dequant_gather_add_rms_norm(
 at::Tensor dense_cube_gemv_int8(at::Tensor a, at::Tensor b)
 {
     int64_t m = a.size(0);
-    int64_t n = b.size(1);
+    int64_t n = b.size(0); // b is [N, K] K-contiguous transposed layout
     at::Tensor c = torch::empty(
         {m, n},
         torch::TensorOptions().dtype(torch::kInt32).device(a.device()));

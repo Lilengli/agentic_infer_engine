@@ -18,7 +18,7 @@ from musmith_npu.dist_utils import DistContext
 from musmith_npu.engine import EngineConfig, SpecializedEngine
 from musmith_npu.kv_cache import StaticKVCache
 from musmith_npu.model import Qwen3MoEModel
-from musmith_npu.weights import _quantize_nk_to_kn_int8
+from musmith_npu.weights import _quantize_nk_to_nk_int8
 
 
 def _make_tiny_cfg() -> Qwen3MoEConfig:
@@ -64,11 +64,11 @@ def _clone_w8a8_model_state(src: Qwen3MoEModel, dst: Qwen3MoEModel) -> None:
         # Handle bf16 -> w8a8 attention weight conversion cleanly when testing attn_quant modes
         for l_src, l_dst in zip(src.layers, dst.layers):
             if (not l_src.is_qkv_w8a8) and l_dst.is_qkv_w8a8:
-                q_i8, q_sc = _quantize_nk_to_kn_int8(l_src.wqkv)
+                q_i8, q_sc = _quantize_nk_to_nk_int8(l_src.wqkv)
                 l_dst.wqkv_i8.copy_(q_i8)
                 l_dst.wqkv_scale.copy_(q_sc)
             if (not l_src.is_o_w8a8) and l_dst.is_o_w8a8:
-                o_i8, o_sc = _quantize_nk_to_kn_int8(l_src.wo)
+                o_i8, o_sc = _quantize_nk_to_nk_int8(l_src.wo)
                 l_dst.wo_i8.copy_(o_i8)
                 l_dst.wo_scale.copy_(o_sc)
 
