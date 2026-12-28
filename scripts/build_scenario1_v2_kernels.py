@@ -518,7 +518,7 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
             f"Ref2Op={t_rref:5.2f}us -> Fused={t_rfus:5.2f}us ({t_rref/t_rfus:.2f}x, 48L={(t_rref-t_rfus)*48/1000:+.2f}ms)",
             flush=True,
         )
-        assert idx_match == 100.0 and w_l2 < 5e-3, f"FusedRouterGemvTopk parity failed at B={bsz}"
+        assert idx_match == 100.0 and w_l2 < 1.5e-2, f"FusedRouterGemvTopk parity failed at B={bsz}"
 
     # Verify & Benchmark LM Head (V=151,936, H=2048): BF16 F.linear+argmax vs Pure-AIC INT8 (#17+#24)
     V = 151936

@@ -164,22 +164,8 @@ class SpecializedQwen3MoE(nn.Module):
             )
 
     def _route(self, x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # Scenario-1 V2 Round-5: 16-Core AIV + SyncAll FusedRouterGemvTopk replaces BOTH
-        # F.linear(x, gate_weight) + FusedTopkSoftmaxRenorm (saves ~12us/layer x 48 = -0.58ms!)
-        fused_gemv_topk = get_kernel("fused_router_gemv_topk")
-        if (
-            fused_gemv_topk is not None
-            and self.norm_topk_prob
-            and x_2d.device.type == "npu"
-            and x_2d.dtype == torch.bfloat16
-            and 1 <= x_2d.shape[0] <= 8
-            and self.hidden_size <= 3072
-            and self.num_experts <= 256
-            and (self.num_experts % 8) == 0
-        ):
-            topk_weights, topk_indices = fused_gemv_topk(x_2d, self.gate_weight, self.top_k)
-            return topk_weights, topk_indices
-
+        # Note: Gate G3-6 proved 24-AIC F.linear + FusedTopkSoftmaxRenorm (18.15us) beats
+        # 16-AIV SyncAll FusedRouterGemvTopk (20.55us) on 910B2C -> keep AIC Cube + FusedTopk!
         router_logits = F.linear(x_2d, self.gate_weight)  # [T, E]
         fused_router = get_kernel("fused_topk_softmax_renorm")
         if (
