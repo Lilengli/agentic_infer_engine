@@ -451,6 +451,7 @@ class Qwen3MoEModel(nn.Module):
         moe_grouped_min_b: int = 4,
         enable_cross_layer_fusion: bool = True,
         moe_layout: str = "kn",
+        lm_head_quant: str = "bf16",
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -463,6 +464,8 @@ class Qwen3MoEModel(nn.Module):
         self.moe_grouped_min_b = int(moe_grouped_min_b)
         self.enable_cross_layer_fusion = bool(enable_cross_layer_fusion)
         self.moe_layout = moe_layout
+        self.lm_head_quant = lm_head_quant if (self.is_w8a8 and ctx.world_size == 1) else "bf16"
+        self.is_lm_head_w8a8 = (self.lm_head_quant == "w8a8")
         self.vocab_local = cfg.vocab_size // ctx.world_size
 
         dev = ctx.device
@@ -490,11 +493,19 @@ class Qwen3MoEModel(nn.Module):
         self.norm_weight = nn.Parameter(
             torch.empty(cfg.hidden_size, dtype=dtype, device=dev), requires_grad=False
         )
-        # Keep LM Head in BF16 (avoids CANN npu_quant_matmul N>65535 +4.86ms/+8.5ms bug!)
-        self.lm_head_weight = nn.Parameter(
-            torch.empty((self.vocab_local, cfg.hidden_size), dtype=dtype, device=dev),
-            requires_grad=False,
-        )
+        # LM Head: BF16 by default (exact logits) or zero-stride [V, H] Pure-AIC INT8 (--lm-head-quant w8a8, -0.28ms!)
+        if self.is_lm_head_w8a8:
+            self.register_buffer(
+                "lm_head_i8", torch.empty((self.vocab_local, cfg.hidden_size), dtype=torch.int8, device=dev)
+            )
+            self.register_buffer(
+                "lm_head_scale", torch.empty((self.vocab_local,), dtype=torch.float32, device=dev)
+            )
+        else:
+            self.lm_head_weight = nn.Parameter(
+                torch.empty((self.vocab_local, cfg.hidden_size), dtype=dtype, device=dev),
+                requires_grad=False,
+            )
 
         self.rotary = RotaryEmbedding(
             head_dim=cfg.head_dim,
@@ -504,12 +515,45 @@ class Qwen3MoEModel(nn.Module):
             device=dev,
         )
 
-    def _lm_head_local(self, last_hidden: torch.Tensor) -> torch.Tensor:
+    def _lm_head_local(
+        self,
+        last_hidden: torch.Tensor,
+        x_q: Optional[torch.Tensor] = None,
+        x_sc: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if self.is_lm_head_w8a8:
+            if x_q is None or x_sc is None:
+                x_q, x_sc = dynamic_quant_per_token(last_hidden)
+            dense_i8 = get_kernel("dense_cube_gemv_int8")
+            if dense_i8 is not None and last_hidden.device.type == "npu" and last_hidden.shape[0] <= 16:
+                logits_i32 = dense_i8(x_q, self.lm_head_i8)
+                return (logits_i32.float() * self.lm_head_scale.unsqueeze(0) * x_sc.unsqueeze(-1)).to(last_hidden.dtype)
+            return quant_linear(x_q, x_sc, self.lm_head_i8, self.lm_head_scale, last_hidden.dtype, weight_nk=True)
         return F.linear(last_hidden, self.lm_head_weight)
 
-    def _lm_head_greedy(self, last_hidden: torch.Tensor) -> torch.Tensor:
-        """Vocab-sharded greedy argmax: exchanges only [B, 1] val+idx instead of 151K logits."""
-        local_logits = self._lm_head_local(last_hidden)  # [B, vocab_local]
+    def _lm_head_greedy(
+        self,
+        last_hidden: torch.Tensor,
+        x_q: Optional[torch.Tensor] = None,
+        x_sc: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Vocab-sharded greedy argmax (or zero-BF16 Pure-AIC INT8 DenseCubeGemvInt8 + FusedDequantArgmax!)."""
+        if self.is_lm_head_w8a8 and self.ctx.world_size == 1:
+            dense_i8 = get_kernel("dense_cube_gemv_int8")
+            deq_argmax = get_kernel("fused_dequant_argmax")
+            if (
+                dense_i8 is not None
+                and deq_argmax is not None
+                and last_hidden.device.type == "npu"
+                and last_hidden.shape[0] <= 16
+                and (self.vocab_local % 32) == 0
+            ):
+                if x_q is None:
+                    x_q, _ = dynamic_quant_per_token(last_hidden)
+                logits_i32 = dense_i8(x_q, self.lm_head_i8)
+                return deq_argmax(logits_i32, self.lm_head_scale)
+
+        local_logits = self._lm_head_local(last_hidden, x_q=x_q, x_sc=x_sc)  # [B, vocab_local]
         local_vals, local_idx = local_logits.max(dim=-1, keepdim=True)
         global_idx = local_idx + (self.ctx.rank * self.vocab_local)
 
@@ -521,8 +565,13 @@ class Qwen3MoEModel(nn.Module):
         best_rank = all_vals.argmax(dim=-1, keepdim=True)           # [B, 1]
         return all_idx.gather(-1, best_rank).squeeze(-1)            # [B]
 
-    def _lm_head_full_logits(self, last_hidden: torch.Tensor) -> torch.Tensor:
-        local_logits = self._lm_head_local(last_hidden)
+    def _lm_head_full_logits(
+        self,
+        last_hidden: torch.Tensor,
+        x_q: Optional[torch.Tensor] = None,
+        x_sc: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        local_logits = self._lm_head_local(last_hidden, x_q=x_q, x_sc=x_sc)
         return all_gather_concat(local_logits, self.ctx, dim=-1)
 
     def _lm_head_topk_for_sampling(
@@ -663,9 +712,10 @@ class Qwen3MoEModel(nn.Module):
                     kv_window=kv_window,
                 )
             last_hidden = normed[:, 0, :]
+            last_q = normed_q[:, 0, :] if normed_q is not None else None
             if return_logits:
-                return self._lm_head_full_logits(last_hidden)
-            return self._lm_head_greedy(last_hidden)
+                return self._lm_head_full_logits(last_hidden, x_q=last_q, x_sc=normed_sc)
+            return self._lm_head_greedy(last_hidden, x_q=last_q, x_sc=normed_sc)
 
         residual_opt: Optional[torch.Tensor] = None
         for layer in self.layers:

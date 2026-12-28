@@ -246,8 +246,31 @@ class TestScenario1V2Parity(unittest.TestCase):
             lg_d_nk = m_nk.forward_decode(tok, kv_nk, pos_t, mask_bool, mask_f32, return_logits=True)
             self.assertLess((lg_d_kn - lg_d_nk).abs().max().item(), 1e-4, f"NK decode mismatch ({quant})")
 
+    def test_lm_head_w8a8_fidelity(self):
+        """W8A8 LM Head must preserve >0.999 logit CosSim and exact top-1 on clear winners."""
+        m_bf = Qwen3MoEModel(
+            self.cfg, self.ctx, max_seq_len=128, dtype=torch.float32,
+            quant="w8a8", moe_layout="nk", lm_head_quant="bf16", enable_cross_layer_fusion=True,
+        )
+        m_lm = Qwen3MoEModel(
+            self.cfg, self.ctx, max_seq_len=128, dtype=torch.float32,
+            quant="w8a8", moe_layout="nk", lm_head_quant="w8a8", enable_cross_layer_fusion=True,
+        )
+        _init_random_model_weights(m_bf, seed=1010)
+        with torch.no_grad():
+            _clone_w8a8_model_state(m_bf, m_lm)
+            lm_i8, lm_sc = _quantize_nk_to_nk_int8(m_bf.lm_head_weight)
+            m_lm.lm_head_i8.copy_(lm_i8)
+            m_lm.lm_head_scale.copy_(lm_sc)
+        h = torch.randn((2, self.cfg.hidden_size), dtype=torch.float32)
+        lg_bf = m_bf._lm_head_full_logits(h)
+        lg_i8 = m_lm._lm_head_full_logits(h)
+        cos = torch.nn.functional.cosine_similarity(lg_bf, lg_i8, dim=-1).min().item()
+        self.assertGreater(cos, 0.999, f"W8A8 LM Head CosSim too low: {cos}")
+        self.assertTrue(torch.equal(m_bf._lm_head_greedy(h), m_lm._lm_head_greedy(h)))
+
     def test_static_ascend_c_syntax_and_sync_hygiene_audit(self):
-        """Static audit of all Scenario-1 V2 Ascend C kernels: balanced braces, SetFlag/WaitFlag, zero __host__ lambdas, 22-op exports."""
+        """Static audit of all Scenario-1 V2 Ascend C kernels: balanced braces, SetFlag/WaitFlag, zero __host__ lambdas, 24-op exports."""
         kernel_files = [
             ROOT / "csrc/FusedAddRmsNormDynQuant/question/op_kernel/fused_add_rms_norm_dyn_quant.cpp",
             ROOT / "csrc/FusedDequantGatherAddRmsNorm/question/op_kernel/fused_dequant_gather_add_rms_norm.cpp",
@@ -258,6 +281,8 @@ class TestScenario1V2Parity(unittest.TestCase):
             ROOT / "csrc/IndexedCubeGemvInt8Nk/question/op_kernel/indexed_cube_gemv_int8_nk.cpp",
             ROOT / "csrc/CompactGroupedCubeGemmInt8Nk/question/op_kernel/compact_grouped_cube_gemm_int8_nk.cpp",
             ROOT / "csrc/IndexedCubeGemvBf16Nk/question/op_kernel/indexed_cube_gemv_bf16_nk.cpp",
+            ROOT / "csrc/FusedRouterGemvTopk/question/op_kernel/fused_router_gemv_topk.cpp",
+            ROOT / "csrc/FusedDequantArgmax/question/op_kernel/fused_dequant_argmax.cpp",
             ROOT / "csrc/IndexedCubeGemvInt8/question/op_host/indexed_cube_gemv_int8.cpp",
             ROOT / "csrc/IndexedCubeGemv/question/op_host/indexed_cube_gemv.cpp",
             ROOT / "csrc/FusedAddRmsNormDynQuant/question/op_host/fused_add_rms_norm_dyn_quant.cpp",
@@ -268,6 +293,8 @@ class TestScenario1V2Parity(unittest.TestCase):
             ROOT / "csrc/IndexedCubeGemvInt8Nk/question/op_host/indexed_cube_gemv_int8_nk.cpp",
             ROOT / "csrc/CompactGroupedCubeGemmInt8Nk/question/op_host/compact_grouped_cube_gemm_int8_nk.cpp",
             ROOT / "csrc/IndexedCubeGemvBf16Nk/question/op_host/indexed_cube_gemv_bf16_nk.cpp",
+            ROOT / "csrc/FusedRouterGemvTopk/question/op_host/fused_router_gemv_topk.cpp",
+            ROOT / "csrc/FusedDequantArgmax/question/op_host/fused_dequant_argmax.cpp",
         ]
         for path in kernel_files:
             src = path.read_text(encoding="utf-8")
@@ -293,10 +320,10 @@ class TestScenario1V2Parity(unittest.TestCase):
                 self.assertIn("OP_ADD(", src, f"Missing OP_ADD in {path}")
                 self.assertIn("REGISTER_TILING_DATA_CLASS(", src, f"Missing REGISTER_TILING_DATA_CLASS in {path}")
 
-        # Combined pybind.cpp on op #22 must export ALL 22 ops
-        pybind22 = (ROOT / "csrc/IndexedCubeGemvBf16Nk/validation/pybind.cpp").read_text(encoding="utf-8")
-        exported = re.findall(r'm\.def\("(\w+)"', pybind22)
-        self.assertEqual(len(exported), 22, f"Expected 22 exported ops, found {len(exported)}: {exported}")
+        # Combined pybind.cpp on op #24 must export ALL 24 ops
+        pybind24 = (ROOT / "csrc/FusedDequantArgmax/validation/pybind.cpp").read_text(encoding="utf-8")
+        exported = re.findall(r'm\.def\("(\w+)"', pybind24)
+        self.assertEqual(len(exported), 24, f"Expected 24 exported ops, found {len(exported)}: {exported}")
         for req in (
             "fused_add_rms_norm_dyn_quant",
             "fused_dequant_gather_add_rms_norm",
@@ -306,6 +333,8 @@ class TestScenario1V2Parity(unittest.TestCase):
             "indexed_cube_gemv_int8_nk",
             "compact_grouped_cube_gemm_int8_nk",
             "indexed_cube_gemv_bf16_nk",
+            "fused_router_gemv_topk",
+            "fused_dequant_argmax",
         ):
             self.assertIn(req, exported)
 

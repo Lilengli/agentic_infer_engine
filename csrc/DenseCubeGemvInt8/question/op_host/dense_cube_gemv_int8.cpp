@@ -67,12 +67,28 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     uint32_t numCands = 0U;
 
     const uint32_t pow2Cands[5] = {512U, 256U, 128U, 64U, 1024U};
-    for (uint32_t cN : pow2Cands) {
-        if (cN <= N && (N % cN) == 0U) {
-            uint32_t nt = N / cN;
-            uint32_t tasks = mTiles * nt;
-            uint32_t waves = (tasks + aicNum - 1U) / aicNum;
-            cands[numCands++] = {cN, nt, waves, static_cast<double>(waves) * static_cast<double>(cN)};
+    if (N >= 16384U) {
+        // Large-N LM Head (e.g. V=151,936): use wide 1024/512 tiles (zero-stride 2MB/1MB bursts, ~6 waves on 24 AIC!)
+        const uint32_t largeCands[3] = {1024U, 512U, 256U};
+        for (uint32_t cN : largeCands) {
+            if (cN <= N) {
+                uint32_t nt = (N + cN - 1U) / cN;
+                uint32_t rem = N - (nt - 1U) * cN;
+                if ((rem % 32U) == 0U) {
+                    uint32_t tasks = mTiles * nt;
+                    uint32_t waves = (tasks + aicNum - 1U) / aicNum;
+                    cands[numCands++] = {cN, nt, waves, static_cast<double>(waves) * static_cast<double>(cN)};
+                }
+            }
+        }
+    } else {
+        for (uint32_t cN : pow2Cands) {
+            if (cN <= N && (N % cN) == 0U) {
+                uint32_t nt = N / cN;
+                uint32_t tasks = mTiles * nt;
+                uint32_t waves = (tasks + aicNum - 1U) / aicNum;
+                cands[numCands++] = {cN, nt, waves, static_cast<double>(waves) * static_cast<double>(cN)};
+            }
         }
     }
     if (numCands == 0U) {

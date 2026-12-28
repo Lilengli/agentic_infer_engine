@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-ALL_22_OPS = [
+ALL_24_OPS = [
     ("FusedQkNormRopeKvScatter", ["fused_qk_norm_rope_kv_scatter"]),
     ("IndexedCubeGemv", ["indexed_cube_gemv"]),
     ("FusedTopkSoftmaxRenorm", ["fused_topk_softmax_renorm"]),
@@ -51,12 +51,14 @@ ALL_22_OPS = [
     ("IndexedCubeGemvInt8Nk", ["indexed_cube_gemv_int8_nk"]),
     ("CompactGroupedCubeGemmInt8Nk", ["compact_grouped_cube_gemm_int8_nk"]),
     ("IndexedCubeGemvBf16Nk", ["indexed_cube_gemv_bf16_nk"]),
+    ("FusedRouterGemvTopk", ["fused_router_gemv_topk"]),
+    ("FusedDequantArgmax", ["fused_dequant_argmax"]),
 ]
 
 SCENARIO1_V2_OPS = {
-    "IndexedCubeGemvInt8Nk",
-    "CompactGroupedCubeGemmInt8Nk",
-    "IndexedCubeGemvBf16Nk",
+    "DenseCubeGemvInt8",
+    "FusedRouterGemvTopk",
+    "FusedDequantArgmax",
 }
 
 
@@ -98,14 +100,18 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
     gemv_i8_nk = get_kernel("indexed_cube_gemv_int8_nk")
     grp_gemm_nk = get_kernel("compact_grouped_cube_gemm_int8_nk")
     gemv_bf_nk = get_kernel("indexed_cube_gemv_bf16_nk")
+    router_fused = get_kernel("fused_router_gemv_topk")
+    deq_argmax = get_kernel("fused_dequant_argmax")
+    topk_ref_op = get_kernel("fused_topk_softmax_renorm")
 
     assert all(
         fn is not None
         for fn in (
             fused_norm_dq, fused_cross, gemv_i8, gemv_bf, deq_swi_q, deq_wsum,
-            qk_rope, dense_i8, deq_qk_rope, deq_norm_dq, gemv_i8_nk, grp_gemm_nk, gemv_bf_nk,
+            qk_rope, dense_i8, deq_qk_rope, deq_norm_dq, gemv_i8_nk, grp_gemm_nk,
+            gemv_bf_nk, router_fused, deq_argmax, topk_ref_op,
         )
-    ), "Failed to load Scenario-1 V2 Round-4 custom kernels!"
+    ), "Failed to load Scenario-1 V2 Round-5 custom kernels!"
 
     def time_aclgraph(fn, warmup=15, repeat=100):
         for _ in range(5):
@@ -489,7 +495,60 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
             flush=True,
         )
 
-    print("\n[PASS] ALL 22 Custom Ascend C Kernels (incl. Scenario-1 V2 Round-4 Zero-Stride NK) compiled & verified!", flush=True)
+    # ------------------------------------------------------------------
+    # 6. Gate G3-6: Round-5 FusedRouterGemvTopk (#23) & Pure-AIC INT8 LM Head (#17+#24) Parity & Bench!
+    # ------------------------------------------------------------------
+    print("\n=== [Gate G3-6] Round-5 FusedRouterGemvTopk (#23) & INT8 LM Head (#17+#24) Parity & Microbench ===", flush=True)
+    torch.manual_seed(601)
+    gate_w = (torch.randn((E, H), dtype=torch.float32, device=dev) * 0.05).to(dtype).contiguous()
+    for bsz in (1, 2, 4):
+        xr = (torch.randn((bsz, H), dtype=torch.float32, device=dev) * 0.5).to(dtype).contiguous()
+        tw_f, ti_f = router_fused(xr, gate_w, K)
+        logits_r = F.linear(xr, gate_w)
+        tw_r, ti_r = topk_ref_op(logits_r, K)
+        idx_match = (ti_f == ti_r).float().mean().item() * 100.0
+        w_l2 = ((tw_f.float() - tw_r.float()).norm() / tw_r.float().norm().clamp(min=1e-6)).item()
+
+        def run_router_ref():
+            return topk_ref_op(F.linear(xr, gate_w), K)
+
+        t_rref = time_aclgraph(run_router_ref)
+        t_rfus = time_aclgraph(lambda: router_fused(xr, gate_w, K))
+        print(
+            f"  Router B={bsz} | TopK_Match={idx_match:5.1f}% w_L2={w_l2:.2e} | "
+            f"Ref2Op={t_rref:5.2f}us -> Fused={t_rfus:5.2f}us ({t_rref/t_rfus:.2f}x, 48L={(t_rref-t_rfus)*48/1000:+.2f}ms)",
+            flush=True,
+        )
+        assert idx_match == 100.0 and w_l2 < 5e-3, f"FusedRouterGemvTopk parity failed at B={bsz}"
+
+    # Verify & Benchmark LM Head (V=151,936, H=2048): BF16 F.linear+argmax vs Pure-AIC INT8 (#17+#24)
+    V = 151936
+    lm_bf = (torch.randn((V, H), dtype=torch.float32, device=dev) * 0.02).to(dtype).contiguous()
+    lm_sc = (lm_bf.float().abs().amax(dim=-1) / 127.0).clamp(min=1e-12)
+    lm_i8 = torch.round(lm_bf.float() / lm_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8).contiguous()
+    for bsz in (1, 2, 4):
+        xl = (torch.randn((bsz, H), dtype=torch.float32, device=dev) * 0.5).to(dtype).contiguous()
+        # Plant clear top-1 winners so BF16 vs INT8 argmax match is deterministic
+        for bi in range(bsz):
+            win_id = 1000 + bi * 37111
+            lm_bf[win_id] = xl[bi] * 2.0
+            sc_w = (lm_bf[win_id].float().abs().amax() / 127.0).clamp(min=1e-12)
+            lm_sc[win_id] = sc_w
+            lm_i8[win_id] = torch.round(lm_bf[win_id].float() / sc_w).clamp(-127.0, 127.0).to(torch.int8)
+        xl_i8, _ = torch_npu.npu_dynamic_quant(xl)
+        tok_ref = F.linear(xl, lm_bf).argmax(dim=-1)
+        tok_fus = deq_argmax(dense_i8(xl_i8, lm_i8), lm_sc)
+        assert torch.equal(tok_ref, tok_fus), f"LM Head INT8 argmax mismatch at B={bsz}: {tok_ref} vs {tok_fus}"
+
+        t_lm_bf = time_aclgraph(lambda: F.linear(xl, lm_bf).argmax(dim=-1))
+        t_lm_i8 = time_aclgraph(lambda: deq_argmax(dense_i8(xl_i8, lm_i8), lm_sc))
+        print(
+            f"  LMHead B={bsz} (V=151936) | ExactArgmax=PASS | "
+            f"BF16={t_lm_bf:6.1f}us -> PureAIC_I8={t_lm_i8:6.1f}us ({t_lm_bf/t_lm_i8:.2f}x, save={(t_lm_bf-t_lm_i8)/1000:+.2f}ms)",
+            flush=True,
+        )
+
+    print("\n[PASS] ALL 24 Custom Ascend C Kernels (incl. Scenario-1 V2 Round-5) compiled & verified!", flush=True)
     return 0
 
 
@@ -541,7 +600,7 @@ def main() -> int:
 
     compile_list = []
     task_map = {}
-    for op_name, _ in ALL_22_OPS:
+    for op_name, _ in ALL_24_OPS:
         src_task = ROOT / "csrc" / op_name
         dst_task = args.work_dir / "tasks" / "level2" / "Fusion" / op_name
         run_op_dir = args.work_dir / "runs" / "msopgen" / "lvl2" / "Fusion" / op_name
@@ -564,7 +623,7 @@ def main() -> int:
         batch_compile(compile_list)
 
     all_ok = True
-    for op_name, _ in ALL_22_OPS:
+    for op_name, _ in ALL_24_OPS:
         t = task_map[op_name]
         ok = bool(t.check_compile_success()[0])
         print(f"[build] COMPILE {op_name:<34}: {'PASS' if ok else 'FAIL'}", flush=True)
@@ -580,7 +639,7 @@ def main() -> int:
     opp_paths = []
     ld_paths = []
     ops_entries = []
-    for op_name, exports in ALL_22_OPS:
+    for op_name, exports in ALL_24_OPS:
         t = task_map[op_name]
         lib_path = str(Path(t.find_custom_lib_path(t.src_path)).resolve())
         ld_dir = str((Path(lib_path) / "op_api" / "lib").resolve())
@@ -619,7 +678,7 @@ def main() -> int:
         f'export MUSMITH_OPS_MANIFEST="{manifest_path}"\n',
         encoding="utf-8",
     )
-    print(f"[build] Wrote unified 22-op {manifest_path} and {env_sh}", flush=True)
+    print(f"[build] Wrote unified 24-op {manifest_path} and {env_sh}", flush=True)
 
     env = os.environ.copy()
     env["ASCEND_CUSTOM_OPP_PATH"] = opp_joined + (

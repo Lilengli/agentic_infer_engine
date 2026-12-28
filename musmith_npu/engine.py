@@ -28,6 +28,7 @@ class EngineConfig:
     moe_decode_impl: str = "cube_gmm"
     quant: str = "bf16"                 # "bf16" | "w8a8"
     attn_quant: str = "bf16"            # "bf16" | "qkv_w8a8" | "w8a8" (Pure-AIC INT8 Attention!)
+    lm_head_quant: str = "bf16"         # "bf16" (exact logits) | "w8a8" (Pure-AIC DenseCubeGemvInt8 + FusedDequantArgmax!)
     moe_layout: str = "kn"              # "kn" ([E,K,N]) | "nk" ([E,N,K] zero-stride HBM bursts!)
     moe_grouped_min_b: int = 0          # 0=auto (TP=1 W8A8 -> 2 [proven -1.06ms@B2, -2.15ms@B4]; TP>=2 BF16 -> 6)
     enable_cross_layer_fusion: bool = True
@@ -119,6 +120,7 @@ class SpecializedEngine:
             moe_grouped_min_b=resolved_grouped_min_b,
             enable_cross_layer_fusion=engine_cfg.enable_cross_layer_fusion,
             moe_layout=resolved_moe_layout,
+            lm_head_quant=engine_cfg.lm_head_quant,
         )
 
         if load_weights:
