@@ -35,6 +35,7 @@ class Qwen3MoELayer(nn.Module):
         quant: str = "bf16",
         attn_quant: str = "bf16",
         moe_grouped_min_b: int = 4,
+        moe_layout: str = "kn",
     ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
@@ -115,6 +116,7 @@ class Qwen3MoELayer(nn.Module):
             decode_impl=moe_decode_impl,
             quant=quant,
             moe_grouped_min_b=moe_grouped_min_b,
+            moe_layout=moe_layout,
         )
 
     def _proj_qkv(
@@ -448,6 +450,7 @@ class Qwen3MoEModel(nn.Module):
         attn_quant: str = "bf16",
         moe_grouped_min_b: int = 4,
         enable_cross_layer_fusion: bool = True,
+        moe_layout: str = "kn",
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -459,6 +462,7 @@ class Qwen3MoEModel(nn.Module):
         self.attn_quant = attn_quant if self.is_w8a8 else "bf16"
         self.moe_grouped_min_b = int(moe_grouped_min_b)
         self.enable_cross_layer_fusion = bool(enable_cross_layer_fusion)
+        self.moe_layout = moe_layout
         self.vocab_local = cfg.vocab_size // ctx.world_size
 
         dev = ctx.device
@@ -478,6 +482,7 @@ class Qwen3MoEModel(nn.Module):
                     quant=quant,
                     attn_quant=self.attn_quant,
                     moe_grouped_min_b=moe_grouped_min_b,
+                    moe_layout=moe_layout,
                 )
                 for i in range(cfg.num_hidden_layers)
             ]

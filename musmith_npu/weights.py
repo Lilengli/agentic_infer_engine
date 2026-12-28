@@ -207,6 +207,7 @@ def load_qwen3_moe_weights(
         #   - Otherwise quantize BF16 -> INT8 on-the-fly with the exact same symmetric per-channel rule.
         w13_list, w2_list = [], []
         s13_list, s2_list = [], []
+        moe_is_nk = bool(getattr(moe, "is_nk", False))
         for e_idx in range(cfg.num_experts):
             ep = f"{prefix}.mlp.experts.{e_idx}"
             wg_key = f"{ep}.gate_proj.weight"
@@ -220,22 +221,31 @@ def load_qwen3_moe_weights(
                     sg = reader.get_row_slice(f"{ep}.gate_proj.weight_scale", i_s, i_e).float().reshape(-1)
                     su = reader.get_row_slice(f"{ep}.up_proj.weight_scale", i_s, i_e).float().reshape(-1)
                     sd = reader.get_tensor(f"{ep}.down_proj.weight_scale").float().reshape(-1)
-                    q13 = torch.cat([wg, wu], dim=0).transpose(0, 1).contiguous()
+                    w13_cat = torch.cat([wg, wu], dim=0)
+                    q13 = w13_cat.contiguous() if moe_is_nk else w13_cat.transpose(0, 1).contiguous()
                     sc13 = torch.cat([sg, su], dim=0).contiguous()
-                    q2 = wd.transpose(0, 1).contiguous()
+                    q2 = wd.contiguous() if moe_is_nk else wd.transpose(0, 1).contiguous()
                     sc2 = sd.contiguous()
                 else:
                     w13_nk = torch.cat([wg, wu], dim=0)
-                    q13, sc13 = _quantize_nk_to_kn_int8(w13_nk)
-                    q2, sc2 = _quantize_nk_to_kn_int8(wd)
+                    if moe_is_nk:
+                        q13, sc13 = _quantize_nk_to_nk_int8(w13_nk)
+                        q2, sc2 = _quantize_nk_to_nk_int8(wd)
+                    else:
+                        q13, sc13 = _quantize_nk_to_kn_int8(w13_nk)
+                        q2, sc2 = _quantize_nk_to_kn_int8(wd)
                 w13_list.append(q13)
                 s13_list.append(sc13)
                 w2_list.append(q2)
                 s2_list.append(sc2)
             else:
                 w13_nk = torch.cat([wg, wu], dim=0)
-                w13_list.append(w13_nk.transpose(0, 1).contiguous())
-                w2_list.append(wd.transpose(0, 1).contiguous())
+                if moe_is_nk:
+                    w13_list.append(w13_nk.contiguous())
+                    w2_list.append(wd.contiguous())
+                else:
+                    w13_list.append(w13_nk.transpose(0, 1).contiguous())
+                    w2_list.append(wd.transpose(0, 1).contiguous())
 
         if is_w8a8:
             moe.w_gate_up_i8.copy_(torch.stack(w13_list, dim=0).to(device=dev))

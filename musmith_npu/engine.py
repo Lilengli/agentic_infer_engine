@@ -11,7 +11,7 @@ import torch
 
 from .config import Qwen3MoEConfig
 from .dist_utils import DistContext, barrier, synchronize
-from .kernels import load_custom_kernels
+from .kernels import get_kernel, load_custom_kernels
 from .kv_cache import StaticKVCache
 from .model import Qwen3MoEModel
 from .weights import load_qwen3_moe_weights
@@ -28,6 +28,7 @@ class EngineConfig:
     moe_decode_impl: str = "cube_gmm"
     quant: str = "bf16"                 # "bf16" | "w8a8"
     attn_quant: str = "bf16"            # "bf16" | "qkv_w8a8" | "w8a8" (Pure-AIC INT8 Attention!)
+    moe_layout: str = "kn"              # "kn" ([E,K,N]) | "nk" ([E,N,K] zero-stride HBM bursts!)
     moe_grouped_min_b: int = 0          # 0=auto (TP=1 W8A8 -> 2 [proven -1.06ms@B2, -2.15ms@B4]; TP>=2 BF16 -> 6)
     enable_cross_layer_fusion: bool = True
     graph_unroll: int = 1               # Multi-step in-graph unroll (requires in_graph_step_advance=True)
@@ -101,6 +102,11 @@ class SpecializedEngine:
             if int(engine_cfg.moe_grouped_min_b) > 0
             else (2 if (engine_cfg.quant == "w8a8" and ctx.world_size == 1) else 6)
         )
+        resolved_moe_layout = engine_cfg.moe_layout
+        if resolved_moe_layout == "nk" and ctx.is_npu:
+            needed_nk = "indexed_cube_gemv_int8_nk" if engine_cfg.quant == "w8a8" else "indexed_cube_gemv_bf16_nk"
+            if get_kernel(needed_nk) is None:
+                resolved_moe_layout = "kn"
         self.model = Qwen3MoEModel(
             cfg=self.cfg,
             ctx=ctx,
@@ -112,6 +118,7 @@ class SpecializedEngine:
             attn_quant=engine_cfg.attn_quant,
             moe_grouped_min_b=resolved_grouped_min_b,
             enable_cross_layer_fusion=engine_cfg.enable_cross_layer_fusion,
+            moe_layout=resolved_moe_layout,
         )
 
         if load_weights:

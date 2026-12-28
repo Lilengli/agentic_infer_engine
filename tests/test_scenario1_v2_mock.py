@@ -206,8 +206,48 @@ class TestScenario1V2Parity(unittest.TestCase):
             f"Speculative decode diverged from exact greedy!\nbase={res_base.output_ids}\nspec={res_spec.output_ids}",
         )
 
+    def test_moe_layout_nk_exact_parity_bf16_and_w8a8(self):
+        """Zero-stride [E,N,K] MoE layout must match [E,K,N] 100% identically in both BF16 and W8A8!"""
+        for quant in ("bf16", "w8a8"):
+            m_kn = Qwen3MoEModel(
+                self.cfg, self.ctx, max_seq_len=128, dtype=torch.float32,
+                quant=quant, moe_layout="kn", enable_cross_layer_fusion=(quant == "w8a8"),
+            )
+            m_nk = Qwen3MoEModel(
+                self.cfg, self.ctx, max_seq_len=128, dtype=torch.float32,
+                quant=quant, moe_layout="nk", enable_cross_layer_fusion=(quant == "w8a8"),
+            )
+            _init_random_model_weights(m_kn, seed=901 if quant == "bf16" else 902)
+            with torch.no_grad():
+                _clone_w8a8_model_state(m_kn, m_nk)
+                for l_kn, l_nk in zip(m_kn.layers, m_nk.layers):
+                    if quant == "w8a8":
+                        l_nk.moe.w_gate_up_i8.copy_(l_kn.moe.w_gate_up_i8.transpose(1, 2).contiguous())
+                        l_nk.moe.w_down_i8.copy_(l_kn.moe.w_down_i8.transpose(1, 2).contiguous())
+                    else:
+                        l_nk.moe.w_gate_up.copy_(l_kn.moe.w_gate_up.transpose(1, 2).contiguous())
+                        l_nk.moe.w_down.copy_(l_kn.moe.w_down.transpose(1, 2).contiguous())
+
+            torch.manual_seed(909)
+            prompt = torch.randint(1, 200, (2, 12), dtype=torch.int64)
+            kv_kn = StaticKVCache(self.cfg.num_hidden_layers, 2, 2, 128, 32, torch.float32, torch.device("cpu"))
+            kv_nk = StaticKVCache(self.cfg.num_hidden_layers, 2, 2, 128, 32, torch.float32, torch.device("cpu"))
+            lg_p_kn = m_kn.forward_prefill(prompt, kv_kn, start_pos=0, return_logits=True)
+            lg_p_nk = m_nk.forward_prefill(prompt, kv_nk, start_pos=0, return_logits=True)
+            self.assertLess((lg_p_kn - lg_p_nk).abs().max().item(), 1e-4, f"NK prefill mismatch ({quant})")
+
+            mask_bool = torch.ones((1, 1, 1, 128), dtype=torch.bool)
+            mask_bool[:, :, :, :13].fill_(False)
+            mask_f32 = torch.full((1, 1, 1, 128), -1e4, dtype=torch.float32)
+            mask_f32[:, :, :, :13].zero_()
+            tok = lg_p_kn.argmax(dim=-1, keepdim=True)
+            pos_t = torch.tensor([12], dtype=torch.int64)
+            lg_d_kn = m_kn.forward_decode(tok, kv_kn, pos_t, mask_bool, mask_f32, return_logits=True)
+            lg_d_nk = m_nk.forward_decode(tok, kv_nk, pos_t, mask_bool, mask_f32, return_logits=True)
+            self.assertLess((lg_d_kn - lg_d_nk).abs().max().item(), 1e-4, f"NK decode mismatch ({quant})")
+
     def test_static_ascend_c_syntax_and_sync_hygiene_audit(self):
-        """Static audit of all Scenario-1 V2 Ascend C kernels: balanced braces, SetFlag/WaitFlag, zero __host__ lambdas, 19-op exports."""
+        """Static audit of all Scenario-1 V2 Ascend C kernels: balanced braces, SetFlag/WaitFlag, zero __host__ lambdas, 22-op exports."""
         kernel_files = [
             ROOT / "csrc/FusedAddRmsNormDynQuant/question/op_kernel/fused_add_rms_norm_dyn_quant.cpp",
             ROOT / "csrc/FusedDequantGatherAddRmsNorm/question/op_kernel/fused_dequant_gather_add_rms_norm.cpp",
@@ -215,6 +255,9 @@ class TestScenario1V2Parity(unittest.TestCase):
             ROOT / "csrc/DenseCubeGemvInt8/question/op_kernel/dense_cube_gemv_int8.cpp",
             ROOT / "csrc/FusedDequantQkNormRopeKvScatter/question/op_kernel/fused_dequant_qk_norm_rope_kv_scatter.cpp",
             ROOT / "csrc/FusedDequantAddRmsNormDynQuant/question/op_kernel/fused_dequant_add_rms_norm_dyn_quant.cpp",
+            ROOT / "csrc/IndexedCubeGemvInt8Nk/question/op_kernel/indexed_cube_gemv_int8_nk.cpp",
+            ROOT / "csrc/CompactGroupedCubeGemmInt8Nk/question/op_kernel/compact_grouped_cube_gemm_int8_nk.cpp",
+            ROOT / "csrc/IndexedCubeGemvBf16Nk/question/op_kernel/indexed_cube_gemv_bf16_nk.cpp",
             ROOT / "csrc/IndexedCubeGemvInt8/question/op_host/indexed_cube_gemv_int8.cpp",
             ROOT / "csrc/IndexedCubeGemv/question/op_host/indexed_cube_gemv.cpp",
             ROOT / "csrc/FusedAddRmsNormDynQuant/question/op_host/fused_add_rms_norm_dyn_quant.cpp",
@@ -222,6 +265,9 @@ class TestScenario1V2Parity(unittest.TestCase):
             ROOT / "csrc/DenseCubeGemvInt8/question/op_host/dense_cube_gemv_int8.cpp",
             ROOT / "csrc/FusedDequantQkNormRopeKvScatter/question/op_host/fused_dequant_qk_norm_rope_kv_scatter.cpp",
             ROOT / "csrc/FusedDequantAddRmsNormDynQuant/question/op_host/fused_dequant_add_rms_norm_dyn_quant.cpp",
+            ROOT / "csrc/IndexedCubeGemvInt8Nk/question/op_host/indexed_cube_gemv_int8_nk.cpp",
+            ROOT / "csrc/CompactGroupedCubeGemmInt8Nk/question/op_host/compact_grouped_cube_gemm_int8_nk.cpp",
+            ROOT / "csrc/IndexedCubeGemvBf16Nk/question/op_host/indexed_cube_gemv_bf16_nk.cpp",
         ]
         for path in kernel_files:
             src = path.read_text(encoding="utf-8")
@@ -247,16 +293,19 @@ class TestScenario1V2Parity(unittest.TestCase):
                 self.assertIn("OP_ADD(", src, f"Missing OP_ADD in {path}")
                 self.assertIn("REGISTER_TILING_DATA_CLASS(", src, f"Missing REGISTER_TILING_DATA_CLASS in {path}")
 
-        # Combined pybind.cpp on op #19 must export ALL 19 ops
-        pybind19 = (ROOT / "csrc/FusedDequantAddRmsNormDynQuant/validation/pybind.cpp").read_text(encoding="utf-8")
-        exported = re.findall(r'm\.def\("(\w+)"', pybind19)
-        self.assertEqual(len(exported), 19, f"Expected 19 exported ops, found {len(exported)}: {exported}")
+        # Combined pybind.cpp on op #22 must export ALL 22 ops
+        pybind22 = (ROOT / "csrc/IndexedCubeGemvBf16Nk/validation/pybind.cpp").read_text(encoding="utf-8")
+        exported = re.findall(r'm\.def\("(\w+)"', pybind22)
+        self.assertEqual(len(exported), 22, f"Expected 22 exported ops, found {len(exported)}: {exported}")
         for req in (
             "fused_add_rms_norm_dyn_quant",
             "fused_dequant_gather_add_rms_norm",
             "dense_cube_gemv_int8",
             "fused_dequant_qk_norm_rope_kv_scatter",
             "fused_dequant_add_rms_norm_dyn_quant",
+            "indexed_cube_gemv_int8_nk",
+            "compact_grouped_cube_gemm_int8_nk",
+            "indexed_cube_gemv_bf16_nk",
         ):
             self.assertIn(req, exported)
 

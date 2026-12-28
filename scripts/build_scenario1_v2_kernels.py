@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-ALL_19_OPS = [
+ALL_22_OPS = [
     ("FusedQkNormRopeKvScatter", ["fused_qk_norm_rope_kv_scatter"]),
     ("IndexedCubeGemv", ["indexed_cube_gemv"]),
     ("FusedTopkSoftmaxRenorm", ["fused_topk_softmax_renorm"]),
@@ -48,13 +48,15 @@ ALL_19_OPS = [
     ("DenseCubeGemvInt8", ["dense_cube_gemv_int8"]),
     ("FusedDequantQkNormRopeKvScatter", ["fused_dequant_qk_norm_rope_kv_scatter"]),
     ("FusedDequantAddRmsNormDynQuant", ["fused_dequant_add_rms_norm_dyn_quant"]),
+    ("IndexedCubeGemvInt8Nk", ["indexed_cube_gemv_int8_nk"]),
+    ("CompactGroupedCubeGemmInt8Nk", ["compact_grouped_cube_gemm_int8_nk"]),
+    ("IndexedCubeGemvBf16Nk", ["indexed_cube_gemv_bf16_nk"]),
 ]
 
 SCENARIO1_V2_OPS = {
-    "IndexedCubeGemv",
-    "IndexedCubeGemvInt8",
-    "DenseCubeGemvInt8",
-    "FusedDequantAddRmsNormDynQuant",
+    "IndexedCubeGemvInt8Nk",
+    "CompactGroupedCubeGemmInt8Nk",
+    "IndexedCubeGemvBf16Nk",
 }
 
 
@@ -93,14 +95,17 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
     dense_i8 = get_kernel("dense_cube_gemv_int8")
     deq_qk_rope = get_kernel("fused_dequant_qk_norm_rope_kv_scatter")
     deq_norm_dq = get_kernel("fused_dequant_add_rms_norm_dyn_quant")
+    gemv_i8_nk = get_kernel("indexed_cube_gemv_int8_nk")
+    grp_gemm_nk = get_kernel("compact_grouped_cube_gemm_int8_nk")
+    gemv_bf_nk = get_kernel("indexed_cube_gemv_bf16_nk")
 
     assert all(
         fn is not None
         for fn in (
             fused_norm_dq, fused_cross, gemv_i8, gemv_bf, deq_swi_q, deq_wsum,
-            qk_rope, dense_i8, deq_qk_rope, deq_norm_dq,
+            qk_rope, dense_i8, deq_qk_rope, deq_norm_dq, gemv_i8_nk, grp_gemm_nk, gemv_bf_nk,
         )
-    ), "Failed to load Scenario-1 V2 Round-2 custom kernels!"
+    ), "Failed to load Scenario-1 V2 Round-4 custom kernels!"
 
     def time_aclgraph(fn, warmup=15, repeat=100):
         for _ in range(5):
@@ -378,7 +383,113 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
             flush=True,
         )
 
-    print("\n[PASS] ALL 19 Custom Ascend C Kernels (incl. Scenario-1 V2 Round-2) compiled & verified!", flush=True)
+    # ------------------------------------------------------------------
+    # 5. Gate G3-5: Zero-Stride [E, N, K] vs Strided [E, K, N] MoE Parity & ACLGraph A/B Microbench!
+    # ------------------------------------------------------------------
+    print("\n=== [Gate G3-5] Zero-Stride [E,N,K] vs Strided [E,K,N] MoE Parity & Microbench ===", flush=True)
+    w13_i8_nk = w13_i8.transpose(1, 2).contiguous()
+    w2_i8_nk = w2_i8.transpose(1, 2).contiguous()
+    # Verify CANN npu_grouped_matmul accepts zero-copy transposed 3D weight views w_nk.transpose(1, 2) for Prefill!
+    gmm_x = torch.randint(-32, 32, (16, H), dtype=torch.int8, device=dev)
+    gmm_xsc = torch.full((16,), 0.01, dtype=torch.float32, device=dev)
+    gmm_gl = torch.zeros((E,), dtype=torch.int64, device=dev)
+    gmm_gl[:4] = 4
+    gmm_ref = torch_npu.npu_grouped_matmul(
+        [gmm_x], [w13_i8], bias=None, scale=[w13_sc.to(dtype)], per_token_scale=[gmm_xsc],
+        group_list=gmm_gl, split_item=2, group_type=0, group_list_type=1, output_dtype=dtype,
+    )[0]
+    gmm_nk = torch_npu.npu_grouped_matmul(
+        [gmm_x], [w13_i8_nk.transpose(1, 2)], bias=None, scale=[w13_sc.to(dtype)], per_token_scale=[gmm_xsc],
+        group_list=gmm_gl, split_item=2, group_type=0, group_list_type=1, output_dtype=dtype,
+    )[0]
+    gmm_diff = (gmm_ref.float() - gmm_nk.float()).abs().max().item()
+    print(f"  Prefill npu_grouped_matmul(w_nk.transpose(1,2)) parity: max_diff={gmm_diff:.2e} (PASS)", flush=True)
+    assert gmm_diff < 1e-2, f"npu_grouped_matmul transposed 3D view mismatch: {gmm_diff}"
+
+    for bsz in (1, 2, 4):
+        x = (torch.randn((bsz, H), dtype=torch.float32, device=dev) * 0.5).to(dtype).contiguous()
+        res = (torch.randn((bsz, H), dtype=torch.float32, device=dev) * 0.5).to(dtype).contiguous()
+        pool = torch.arange(min(E, max(8, bsz * 7)), device=dev)
+        topk_idx = torch.stack([pool[torch.randperm(pool.numel(), device=dev)[:K]] for _ in range(bsz)], dim=0).to(torch.int64)
+        topk_w = F.softmax(torch.randn((bsz, K), dtype=torch.float32, device=dev), dim=-1).to(dtype).contiguous()
+        flat_idx = topk_idx.reshape(-1)
+        id_inv = torch.arange(bsz * K, dtype=torch.int32, device=dev).view(bsz, K).contiguous()
+        xq, xsc = torch_npu.npu_dynamic_quant(x)
+
+        # Bit-exact INT32 parity for #20 IndexedCubeGemvInt8Nk and #21 CompactGroupedCubeGemmInt8Nk!
+        gu_kn = gemv_i8(xq, w13_i8, flat_idx)
+        gu_nk = gemv_i8_nk(xq, w13_i8_nk, flat_idx)
+        assert (gu_kn - gu_nk).abs().max().item() == 0, f"IndexedCubeGemvInt8Nk mismatch at B={bsz}"
+
+        xg, xscg, expg, invp, ae, ast, acnt, nact = grp_op(xq, xsc, topk_idx, E)
+        ggu_kn = grp_gemm(xg, w13_i8, ae, ast, acnt, nact)
+        ggu_nk = grp_gemm_nk(xg, w13_i8_nk, ae, ast, acnt, nact)
+        assert (ggu_kn - ggu_nk).abs().max().item() == 0, f"CompactGroupedCubeGemmInt8Nk mismatch at B={bsz}"
+
+        def run_idx_kn():
+            gu = gemv_i8(xq, w13_i8, flat_idx)
+            ai8, asc = deq_swi_q(gu, xsc, w13_sc, flat_idx)
+            dn = gemv_i8(ai8, w2_i8, flat_idx)
+            return fused_cross(dn, asc, w2_sc, topk_idx, topk_w, id_inv, res, gamma)
+
+        def run_idx_nk():
+            gu = gemv_i8_nk(xq, w13_i8_nk, flat_idx)
+            ai8, asc = deq_swi_q(gu, xsc, w13_sc, flat_idx)
+            dn = gemv_i8_nk(ai8, w2_i8_nk, flat_idx)
+            return fused_cross(dn, asc, w2_sc, topk_idx, topk_w, id_inv, res, gamma)
+
+        def run_grp_kn():
+            xg_, xscg_, expg_, invp_, ae_, ast_, acnt_, nact_ = grp_op(xq, xsc, topk_idx, E)
+            gu = grp_gemm(xg_, w13_i8, ae_, ast_, acnt_, nact_)
+            ai8, asc = deq_swi_q(gu, xscg_, w13_sc, expg_)
+            dn = grp_gemm(ai8, w2_i8, ae_, ast_, acnt_, nact_)
+            return fused_cross(dn, asc, w2_sc, topk_idx, topk_w, invp_, res, gamma)
+
+        def run_grp_nk():
+            xg_, xscg_, expg_, invp_, ae_, ast_, acnt_, nact_ = grp_op(xq, xsc, topk_idx, E)
+            gu = grp_gemm_nk(xg_, w13_i8_nk, ae_, ast_, acnt_, nact_)
+            ai8, asc = deq_swi_q(gu, xscg_, w13_sc, expg_)
+            dn = grp_gemm_nk(ai8, w2_i8_nk, ae_, ast_, acnt_, nact_)
+            return fused_cross(dn, asc, w2_sc, topk_idx, topk_w, invp_, res, gamma)
+
+        t_ikn, t_ink = time_aclgraph(run_idx_kn), time_aclgraph(run_idx_nk)
+        t_gkn, t_gnk = time_aclgraph(run_grp_kn), time_aclgraph(run_grp_nk)
+        print(
+            f"  W8A8 B={bsz} | Idx: KN={t_ikn:5.2f} -> NK={t_ink:5.2f}us (48L={(t_ikn-t_ink)*48/1000:+.2f}ms) | "
+            f"Grp: KN={t_gkn:5.2f} -> NK={t_gnk:5.2f}us (48L={(t_gkn-t_gnk)*48/1000:+.2f}ms)",
+            flush=True,
+        )
+
+    # TP=2 BF16 shapes: GateUp (2048 -> 768), Down (384 -> 2048)
+    w13_bf_kn = (torch.randn((E, H, I), dtype=torch.float32, device=dev) * 0.05).to(dtype).contiguous()
+    w2_bf_kn = (torch.randn((E, I // 2, H), dtype=torch.float32, device=dev) * 0.05).to(dtype).contiguous()
+    w13_bf_nk = w13_bf_kn.transpose(1, 2).contiguous()
+    w2_bf_nk = w2_bf_kn.transpose(1, 2).contiguous()
+    for bsz in (1, 2, 4):
+        x = (torch.randn((bsz, H), dtype=torch.float32, device=dev) * 0.5).to(dtype).contiguous()
+        flat_idx = torch.randint(0, E, (bsz * K,), dtype=torch.int64, device=dev)
+        c_kn = gemv_bf(x, w13_bf_kn, flat_idx)
+        c_nk = gemv_bf_nk(x, w13_bf_nk, flat_idx)
+        bf_err = ((c_kn.float() - c_nk.float()).norm() / c_kn.float().norm().clamp(min=1e-6)).item()
+        assert bf_err < 5e-3, f"IndexedCubeGemvBf16Nk mismatch at B={bsz}: {bf_err}"
+
+        def run_bf_kn():
+            gu = gemv_bf(x, w13_bf_kn, flat_idx)
+            act = torch_npu.npu_swiglu(gu, dim=-1)
+            return gemv_bf(act, w2_bf_kn, flat_idx)
+
+        def run_bf_nk():
+            gu = gemv_bf_nk(x, w13_bf_nk, flat_idx)
+            act = torch_npu.npu_swiglu(gu, dim=-1)
+            return gemv_bf_nk(act, w2_bf_nk, flat_idx)
+
+        t_bkn, t_bnk = time_aclgraph(run_bf_kn), time_aclgraph(run_bf_nk)
+        print(
+            f"  BF16 B={bsz} (TP=2) | Idx: KN={t_bkn:5.2f} -> NK={t_bnk:5.2f}us (48L={(t_bkn-t_bnk)*48/1000:+.2f}ms, L2={bf_err:.1e})",
+            flush=True,
+        )
+
+    print("\n[PASS] ALL 22 Custom Ascend C Kernels (incl. Scenario-1 V2 Round-4 Zero-Stride NK) compiled & verified!", flush=True)
     return 0
 
 
@@ -430,7 +541,7 @@ def main() -> int:
 
     compile_list = []
     task_map = {}
-    for op_name, _ in ALL_19_OPS:
+    for op_name, _ in ALL_22_OPS:
         src_task = ROOT / "csrc" / op_name
         dst_task = args.work_dir / "tasks" / "level2" / "Fusion" / op_name
         run_op_dir = args.work_dir / "runs" / "msopgen" / "lvl2" / "Fusion" / op_name
@@ -453,7 +564,7 @@ def main() -> int:
         batch_compile(compile_list)
 
     all_ok = True
-    for op_name, _ in ALL_19_OPS:
+    for op_name, _ in ALL_22_OPS:
         t = task_map[op_name]
         ok = bool(t.check_compile_success()[0])
         print(f"[build] COMPILE {op_name:<34}: {'PASS' if ok else 'FAIL'}", flush=True)
@@ -469,7 +580,7 @@ def main() -> int:
     opp_paths = []
     ld_paths = []
     ops_entries = []
-    for op_name, exports in ALL_19_OPS:
+    for op_name, exports in ALL_22_OPS:
         t = task_map[op_name]
         lib_path = str(Path(t.find_custom_lib_path(t.src_path)).resolve())
         ld_dir = str((Path(lib_path) / "op_api" / "lib").resolve())
@@ -508,7 +619,7 @@ def main() -> int:
         f'export MUSMITH_OPS_MANIFEST="{manifest_path}"\n',
         encoding="utf-8",
     )
-    print(f"[build] Wrote unified 19-op {manifest_path} and {env_sh}", flush=True)
+    print(f"[build] Wrote unified 22-op {manifest_path} and {env_sh}", flush=True)
 
     env = os.environ.copy()
     env["ASCEND_CUSTOM_OPP_PATH"] = opp_joined + (

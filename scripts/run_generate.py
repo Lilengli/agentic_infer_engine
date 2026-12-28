@@ -33,6 +33,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--attn-backend", type=str, default="auto", choices=["auto", "fia", "sdpa"])
     p.add_argument("--quant", type=str, default="bf16", choices=["bf16", "w8a8"])
     p.add_argument("--attn-quant", type=str, default="bf16", choices=["bf16", "qkv_w8a8", "w8a8"], help="Attention quant mode (w8a8 uses Pure-AIC DenseCubeGemvInt8 + FusedDequant epilogues!)")
+    p.add_argument("--moe-layout", type=str, default="nk", choices=["kn", "nk"], help="MoE expert weight layout: nk=[E,N,K] zero-stride HBM bursts (default) vs kn=[E,K,N]")
     p.add_argument("--moe-grouped-min-b", type=int, default=0, help="0=auto (TP=1 W8A8 -> 2; TP>=2 BF16 -> 6)")
     p.add_argument("--graph-unroll", type=int, default=1, help="Multi-step in-graph unroll factor (auto-enables in-graph advance if > 1)")
     p.add_argument("--no-cross-layer-fusion", action="store_true", help="Disable L3 cross-layer fusion (for A/B ablation)")
@@ -60,6 +61,7 @@ def main() -> int:
         attn_backend=args.attn_backend,
         quant=args.quant,
         attn_quant=args.attn_quant,
+        moe_layout=args.moe_layout,
         moe_grouped_min_b=args.moe_grouped_min_b,
         enable_cross_layer_fusion=not args.no_cross_layer_fusion,
         graph_unroll=args.graph_unroll,
