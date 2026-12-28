@@ -20,7 +20,8 @@ extern "C" __global__ __aicore__ void fused_dequant_argmax(
     GM_ADDR workspace,
     GM_ADDR tiling)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    // KERNEL_TYPE_MIX_AIV_1_0 launches pure AIV cores (SetBlockDim=usedCores) WITH FFTS+ hardware SyncAll enabled!
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIV_1_0);
     GET_TILING_DATA(t, tiling);
 
     uint32_t coreIdx = GetBlockIdx();

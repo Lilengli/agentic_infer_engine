@@ -56,7 +56,6 @@ ALL_24_OPS = [
 ]
 
 SCENARIO1_V2_OPS = {
-    "DenseCubeGemvInt8",
     "FusedRouterGemvTopk",
     "FusedDequantArgmax",
 }
