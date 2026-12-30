@@ -3,10 +3,10 @@
 
 Measures ACLGraph latency across local batch sizes B = 1, 2, 4, 8, 12, 16, 20, 24, 32 comparing:
   1. Custom Pure-AIC Zero-Copy W8A8 (`IndexedCubeGemvInt8` + `FusedDequantSwigluDynQuant` + `FusedDequantWeightedSum`)
-  2. CANN Token-Grouped W8A8 (`npu_grouped_matmul` over E=128 experts + `npu_swiglu` + `npu_dynamic_quant`)
+  2. CANN Official INT32-Fused W8A8 (`npu_grouped_matmul(INT32)` + `npu_dequant_swiglu_quant`, matching vllm-ascend!)
+  3. CANN Legacy BF16-Out W8A8 (`npu_grouped_matmul(BF16)` + `npu_swiglu` + `npu_dynamic_quant`)
 
-Automatically discovers the exact hardware crossover point `MOE_CROSSOVER_T` where CANN grouped
-GEMM overtakes per-token indexed GEMV due to expert weight reuse (Regime I -> Regime II boundary)!
+Automatically discovers the exact hardware crossover point against the STRONGEST available CANN baseline!
 """
 
 from __future__ import annotations
@@ -84,15 +84,16 @@ def main() -> int:
     w2_sc = (torch.rand((E, H), dtype=torch.float32, device=dev) * 0.01 + 0.002).contiguous()
     w2_sc_bf16 = w2_sc.to(torch.bfloat16).contiguous()
 
+    has_deq_swiglu_q = hasattr(torch_npu, "npu_dequant_swiglu_quant")
     print(
         f"\n=== Regime I -> II Hardware Crossover Sweep (TP=1 Qwen3-30B-A3B W8A8 MoE: "
-        f"E={E}, K={K}, H={H}, I={I}) ==="
+        f"E={E}, K={K}, H={H}, I={I}, official_int32_swiglu_quant={has_deq_swiglu_q}) ==="
     )
     print(
-        f"{'B_local':>7} | {'UniqExp':>7} | {'AgentCube(us)':>13} | {'CANN_GMM(us)':>12} | "
-        f"{'Winner':>10} | {'Speedup':>8} | {'L2_Rel':>8}"
+        f"{'B_local':>7} | {'UniqExp':>7} | {'AgentCube(us)':>13} | {'CANN_INT32(us)':>14} | "
+        f"{'CANN_BF16(us)':>13} | {'Winner':>10} | {'vsBestCANN':>10} | {'L2_Rel':>8}"
     )
-    print("-" * 82)
+    print("-" * 102)
 
     recommended_crossover = 0
 
@@ -143,6 +144,44 @@ def main() -> int:
             out.index_add_(0, tok_ids, (dn * w_s).to(torch.bfloat16))
             return out
 
+        def run_cann_gmm_int32():
+            """Official vllm-ascend W8A8_DYNAMIC INT32->npu_dequant_swiglu_quant fused MoE path."""
+            xq, xsc = dynamic_quant_per_token(x)
+            _, order = torch.sort(flat_idx)
+            tok_ids = torch.div(order, K, rounding_mode="floor")
+            xq_s = xq.index_select(0, tok_ids)
+            xsc_s = xsc.index_select(0, tok_ids)
+            ones = torch.ones_like(flat_idx, dtype=torch.int64)
+            group_list = torch.zeros(E, dtype=torch.int64, device=dev)
+            group_list.scatter_add_(0, flat_idx, ones)
+
+            gu_i32 = torch_npu.npu_grouped_matmul(
+                [xq_s], [w13_i8], bias=None,
+                group_list=group_list, split_item=2, group_type=0, group_list_type=1,
+                output_dtype=torch.int32,
+            )[0]
+            aq, asc = torch_npu.npu_dequant_swiglu_quant(
+                gu_i32,
+                weight_scale=w13_sc,
+                activation_scale=xsc_s,
+                bias=None,
+                quant_scale=None,
+                quant_offset=None,
+                group_index=group_list,
+                activate_left=True,
+                quant_mode=1,
+            )
+            dn = torch_npu.npu_grouped_matmul(
+                [aq], [w2_i8], bias=None,
+                scale=[w2_sc_bf16], per_token_scale=[asc],
+                group_list=group_list, split_item=2, group_type=0, group_list_type=1,
+                output_dtype=torch.bfloat16,
+            )[0]
+            w_s = topk_w.reshape(-1).index_select(0, order).unsqueeze(-1)
+            out = torch.zeros_like(x)
+            out.index_add_(0, tok_ids, (dn * w_s).to(torch.bfloat16))
+            return out
+
         y_ag = run_agent_cube()
         y_gmm = run_cann_gmm()
         torch.npu.synchronize()
@@ -151,23 +190,33 @@ def main() -> int:
         ).item()
 
         t_ag = time_aclgraph(run_agent_cube, iters=args.iters)
-        t_gmm = time_aclgraph(run_cann_gmm, iters=args.iters)
+        t_gmm_bf16 = time_aclgraph(run_cann_gmm, iters=args.iters)
+        t_gmm_i32: float | None = None
+        if has_deq_swiglu_q:
+            try:
+                _ = run_cann_gmm_int32()
+                torch.npu.synchronize()
+                t_gmm_i32 = time_aclgraph(run_cann_gmm_int32, iters=args.iters)
+            except Exception as e:
+                print(f"  [WARN] npu_dequant_swiglu_quant fallback at B={b}: {type(e).__name__}: {e}", flush=True)
 
-        if t_ag <= t_gmm:
+        t_best_cann = min(t_gmm_bf16, t_gmm_i32) if t_gmm_i32 is not None else t_gmm_bf16
+        if t_ag <= t_best_cann:
             winner = "AgentCube"
-            sp = t_gmm / t_ag
+            sp = t_best_cann / t_ag
             recommended_crossover = b
         else:
             winner = "CANN_GMM"
-            sp = t_ag / t_gmm
+            sp = t_ag / t_best_cann
 
+        i32_str = f"{t_gmm_i32:12.2f}us" if t_gmm_i32 is not None else f"{'N/A':>14}"
         print(
-            f"{b:7d} | {uniq_exp:7d} | {t_ag:11.2f}us | {t_gmm:10.2f}us | "
-            f"{winner:>10} | {sp:7.2f}x | {l2_rel:8.2e}",
+            f"{b:7d} | {uniq_exp:7d} | {t_ag:11.2f}us | {i32_str} | "
+            f"{t_gmm_bf16:11.2f}us | {winner:>10} | {sp:9.2f}x | {l2_rel:8.2e}",
             flush=True,
         )
 
-    print("-" * 82)
+    print("-" * 102)
     print(
         f"[crossover] Recommended --moe-crossover-t {recommended_crossover} "
         f"(use AgentCube for B_local <= {recommended_crossover}, CANN_GMM above!)"

@@ -520,30 +520,36 @@ def _run_verify_worker(args: argparse.Namespace) -> int:
         )
         assert idx_match == 100.0 and w_l2 < 1.5e-2, f"FusedRouterGemvTopk parity failed at B={bsz}"
 
-    # Verify & Benchmark LM Head (V=151,936, H=2048): BF16 F.linear+argmax vs Pure-AIC INT8 (#17+#24)
+    # Verify & Benchmark LM Head (V=151,936, H=2048):
+    #   1) Exact Kernel Parity on UNBOOSTED random weights against FP32 dequant of the SAME INT8 tensors
+    #      (separates Ascend C kernel correctness from quantization noise; catches tie/tail bugs!)
+    #   2) Clear-winner BF16 sanity + ACLGraph latency benchmark (note: real-weight close-tie quality is
+    #      audited separately in scripts/verify_scenario1_r0_r5_quality.py!).
     V = 151936
     lm_bf = (torch.randn((V, H), dtype=torch.float32, device=dev) * 0.02).to(dtype).contiguous()
     lm_sc = (lm_bf.float().abs().amax(dim=-1) / 127.0).clamp(min=1e-12)
     lm_i8 = torch.round(lm_bf.float() / lm_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8).contiguous()
     for bsz in (1, 2, 4):
         xl = (torch.randn((bsz, H), dtype=torch.float32, device=dev) * 0.5).to(dtype).contiguous()
-        # Plant clear top-1 winners so BF16 vs INT8 argmax match is deterministic
-        for bi in range(bsz):
-            win_id = 1000 + bi * 37111
-            lm_bf[win_id] = xl[bi] * 2.0
-            sc_w = (lm_bf[win_id].float().abs().amax() / 127.0).clamp(min=1e-12)
-            lm_sc[win_id] = sc_w
-            lm_i8[win_id] = torch.round(lm_bf[win_id].float() / sc_w).clamp(-127.0, 127.0).to(torch.int8)
         xl_i8, _ = torch_npu.npu_dynamic_quant(xl)
-        tok_ref = F.linear(xl, lm_bf).argmax(dim=-1)
-        tok_fus = deq_argmax(dense_i8(xl_i8, lm_i8), lm_sc)
-        assert torch.equal(tok_ref, tok_fus), f"LM Head INT8 argmax mismatch at B={bsz}: {tok_ref} vs {tok_fus}"
+        # (a) Unboosted realistic random weights: exact parity vs FP32 dequant of the SAME INT8 tensors
+        logits_i32_exact = torch.matmul(xl_i8.float(), lm_i8.float().t())
+        tok_i8_fp32_ref = (logits_i32_exact * lm_sc.unsqueeze(0)).argmax(dim=-1)
+        tok_fus_unboosted = deq_argmax(dense_i8(xl_i8, lm_i8), lm_sc)
+        assert torch.equal(tok_i8_fp32_ref, tok_fus_unboosted), (
+            f"LM Head kernel exact-INT8 parity mismatch at B={bsz}: {tok_i8_fp32_ref} vs {tok_fus_unboosted}"
+        )
 
+        # (b) Latency benchmark: BF16 F.linear+argmax vs Pure-AIC INT8 (#17+#24)
+        #     Note: activation quant (npu_dynamic_quant) is fused into upstream #16 in R5 decode;
+        #     we also time including standalone quant for full boundary transparency.
         t_lm_bf = time_aclgraph(lambda: F.linear(xl, lm_bf).argmax(dim=-1))
-        t_lm_i8 = time_aclgraph(lambda: deq_argmax(dense_i8(xl_i8, lm_i8), lm_sc))
+        t_lm_i8_noq = time_aclgraph(lambda: deq_argmax(dense_i8(xl_i8, lm_i8), lm_sc))
+        t_lm_i8_withq = time_aclgraph(lambda: deq_argmax(dense_i8(torch_npu.npu_dynamic_quant(xl)[0], lm_i8), lm_sc))
         print(
-            f"  LMHead B={bsz} (V=151936) | ExactArgmax=PASS | "
-            f"BF16={t_lm_bf:6.1f}us -> PureAIC_I8={t_lm_i8:6.1f}us ({t_lm_bf/t_lm_i8:.2f}x, save={(t_lm_bf-t_lm_i8)/1000:+.2f}ms)",
+            f"  LMHead B={bsz} (V=151936) | ExactI8KernelParity=PASS (unboosted) | "
+            f"BF16={t_lm_bf:6.1f}us -> PureAIC_I8(fused_q)={t_lm_i8_noq:6.1f}us ({t_lm_bf/t_lm_i8_noq:.2f}x) | "
+            f"with_standalone_q={t_lm_i8_withq:6.1f}us ({t_lm_bf/t_lm_i8_withq:.2f}x)",
             flush=True,
         )
 

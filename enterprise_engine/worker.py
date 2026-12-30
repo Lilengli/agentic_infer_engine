@@ -32,7 +32,7 @@ from musmith_npu.attention import (
     rms_norm,
 )
 from musmith_npu.config import Qwen3MoEConfig
-from musmith_npu.dist_utils import DistContext, all_reduce_sum
+from musmith_npu.dist_utils import DistContext, all_reduce_sum, synchronize
 from musmith_npu.kernels import get_kernel, load_custom_kernels
 from musmith_npu.model import Qwen3MoEModel
 from musmith_npu.moe import dynamic_quant_per_token
@@ -1395,6 +1395,7 @@ class EnterpriseReplicaWorker:
         if ideal_eff >= cur_eff:
             return
 
+        synchronize(self.ctx)
         t0 = time.perf_counter()
         moved = 0
         while True:
@@ -1417,6 +1418,7 @@ class EnterpriseReplicaWorker:
             moved += 1
 
         if moved > 0:
+            synchronize(self.ctx)
             self.stats_compacted_slots += moved
             self.stats_compact_ms += (time.perf_counter() - t0) * 1000.0
 

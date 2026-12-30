@@ -112,9 +112,10 @@ def compute_l02_theory_gb(stage: Dict[str, Any], batch_size: int = 1, seq_kv: in
         model, prec, par, hw, batch_local=batch_size, seq_len=seq_kv, phase="decode"
     )
     res = search_periodic_ring_fusion(
-        nodes, hw, tp=1, comm_link="X", num_layers=model.num_layers, allow_cv_mix_epilogue=False
+        nodes, hw, tp=1, comm_link="X", num_layers=model.num_layers, allow_cv_mix_epilogue=True
     )
     m = res["metrics"]
+    num_cv_mix_selected = sum(1 for g in res["selected_fused_subgraphs"] if g["unit"] == "CV_MIX")
     layer_b = int(m["layer_dram_bytes_fused_ref"])
     if not stage["cross_layer"]:
         # R0 lacks cross-layer #16 fusion (+84 KiB/layer * B)
@@ -131,6 +132,7 @@ def compute_l02_theory_gb(stage: Dict[str, Any], batch_size: int = 1, seq_kv: in
         "theory_lm_gb": round(q_lm_b / 1e9, 4),
         "theory_total_gb": round(q_tot_b / 1e9, 4),
         "theory_t_mem_ms": round(q_tot_b / (hw.hbm_bw_gbs * 1e6), 3),
+        "num_cv_mix_selected": num_cv_mix_selected,
     }
 
 
@@ -571,9 +573,12 @@ def _run_stage_worker(args: argparse.Namespace) -> int:
         except Exception as e:
             best_pmu = {"error": f"{type(e).__name__}: {e}", "metric_used": metric_name}
 
-    # Mean KV length across clean decode window
-    mean_seq_kv = prompt_len + 5 + clean_steps // 2
-    theory = compute_l02_theory_gb(stage, batch_size=bsz, seq_kv=mean_seq_kv)
+    # Exact mean KV length across the ACTUAL profiler `active` steps (NOT the earlier clean window!)
+    active_base = prompt_len + 5 + clean_steps + wait_steps + warmup_steps
+    active_positions = [min(active_base + i, kv_window - 1) for i in range(active_steps)]
+    active_mean_seq_kv = int(round(sum(active_positions) / len(active_positions)))
+    theory = compute_l02_theory_gb(stage, batch_size=bsz, seq_kv=active_mean_seq_kv)
+    theory_window = compute_l02_theory_gb(stage, batch_size=bsz, seq_kv=kv_window)
 
     meas_tot = float(best_pmu.get("measured_total_gb_per_step", 0.0))
     ratio = round(meas_tot / theory["theory_total_gb"], 3) if theory["theory_total_gb"] > 0 and meas_tot > 0 else 0.0
@@ -585,7 +590,10 @@ def _run_stage_worker(args: argparse.Namespace) -> int:
         "label": stage["label"],
         "batch_size": bsz,
         "prompt_len": prompt_len,
-        "mean_seq_kv": mean_seq_kv,
+        "kv_window": kv_window,
+        "active_positions": active_positions,
+        "active_mean_seq_kv": active_mean_seq_kv,
+        "theory_at_kv_window_gb": theory_window["theory_total_gb"],
         "resolved_moe_layout": engine.model.moe_layout,
         "clean_aclgraph_tpot_ms": round(clean_tpot_ms, 2),
         **theory,
