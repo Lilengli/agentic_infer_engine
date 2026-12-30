@@ -68,9 +68,12 @@ def _cmd_probe_l0(args: argparse.Namespace) -> int:
 
 
 def _cmd_plan_s1_s2(args: argparse.Namespace) -> int:
+    prec_raw = getattr(args, "precision", None)
+    precision_explicit = prec_raw is not None
+    precision_name = prec_raw if precision_explicit else "w8a8"
     p1, p2 = run_s1_s2_planning(
         run_dir=args.run_dir,
-        precision_name=args.precision,
+        precision_name=precision_name,
         batch_local=args.batch_local,
         seq_len=args.seq_len,
         max_seq_len=args.max_seq_len,
@@ -80,6 +83,8 @@ def _cmd_plan_s1_s2(args: argparse.Namespace) -> int:
         force_pp=args.force_pp,
         force_ep=args.force_ep,
         use_real_weights=not args.dummy_weights,
+        lossless_only=bool(getattr(args, "lossless_only", False)),
+        precision_explicit=precision_explicit,
     )
     pp = p1["parallel_plan"]
     ds = p2["dag_summary"]
@@ -232,7 +237,7 @@ def _cmd_plan_l4(args: argparse.Namespace) -> int:
 
 
 def _cmd_validate_gate(args: argparse.Namespace) -> int:
-    res = validate_gate(args.run_dir, args.gate)
+    res = validate_gate(args.run_dir, args.gate, strict_live=bool(getattr(args, "strict_live", False)))
     _print_gate(res)
     return 0 if res.passed else 1
 
@@ -418,6 +423,7 @@ def build_parser() -> argparse.ArgumentParser:
     pg = sub.add_parser("validate-gate", help="Validate Hard Gate G0..G6")
     pg.add_argument("--run-dir", required=True)
     pg.add_argument("--gate", required=True, choices=["G0", "G1", "G2", "G3", "G4", "G5", "G6"])
+    pg.add_argument("--strict-live", action="store_true", help="Require live NPU hardware measurements (release mode)")
     pg.set_defaults(func=_cmd_validate_gate)
 
     # diagnose
@@ -432,7 +438,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--topo-preset", default="910b2c_4card_2x2", choices=sorted(TOPO_PRESET_TEXTS))
     pr.add_argument("--topo-file", default=None)
     pr.add_argument("--live-npu", action="store_true")
-    pr.add_argument("--precision", default="w8a8", choices=sorted(PRECISION_PRESETS))
+    pr.add_argument("--precision", default=None, choices=sorted(PRECISION_PRESETS))
     pr.add_argument("--batch-local", type=int, default=16)
     pr.add_argument("--seq-len", type=int, default=1280)
     pr.add_argument("--max-seq-len", type=int, default=4096)

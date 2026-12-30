@@ -21,64 +21,65 @@ flowchart TD
     G0 -- "FAIL: 补测微基准/重扫topo" --> S0
     G0 -- "PASS (00_hw_profile.json)" --> S1
 
-    subgraph P1 ["Phase 1: 并行骨架与精度耦合规划 (L5.1 + L1 <-> L0)"]
-        S1["S1: 拓扑岛并行骨架规划 (L5.1 + L0.3/0.4)\nDP优先 > 岛内TP > 按需EP > 跨岛PP\n非对称拓扑告警与规避"]
+    subgraph P1 ["Phase 1: 并行骨架、技术矩阵与精度耦合规划 (L5.1 + S1b + L1 <-> L0)"]
+        S1["S1: 拓扑岛并行骨架与容量硬核验 (L5.1 + L0.3/0.4)\n先解析用户硬约束(--lossless-only / target_B@max_S)\n过滤后端不支持拓扑 -> DP优先 > 岛内TP > 按需EP > PP"]
+        S1b["S1b: 25项架构保真技术矩阵与后端能力核验 (01b_technique_matrix.json)\n区分 推荐 / 后端支持 / 已启用 / 已实测"]
         S2["S2: 精度方案与离线权重布局 (L1.1-L1.4)\n模块级混合精度 + 厂商Shape断崖扫描 + 权重预排布"]
-        S2_FB["S2b: 写回 L0 计算图\n注入 AllReduce屏障 + Quant/Dequant节点\n重算理论 T_SOL 与 Q_DRAM_ref"]
-        G1{"G1 核验:\n显存<=安全容量 & 无跨慢链TP/EP?\n量化单层/整网精度预检达标?"}
-        S1 --> S2 --> S2_FB --> G1
+        S2_FB["S2b: 写回 L0 计算图\n注入 AllReduce屏障 + Quant/Dequant节点\n重算理论 T_SOL 与整数级 Q_DRAM_bytes"]
+        G1{"G1 核验:\n显存<=92% & max_B>=target_B & 无跨慢链?\n无损约束一致 & 实测发布模式已过真实权重预检?"}
+        S1 --> S1b --> S2 --> S2_FB --> G1
     end
 
     G1 -- "FAIL 显存超限或慢链" --> S1
-    G1 -- "FAIL 精度超标或Shape断崖" --> S2
-    G1 -- "PASS (01_parallel_plan.json + 02_precision_dag.json)" --> S3
+    G1 -- "FAIL 精度/约束冲突或Shape断崖" --> S2
+    G1 -- "PASS (01_parallel_plan + 01b_matrix + 02_precision_dag)" --> S3
 
     subgraph P2 ["Phase 2: 全局图融合搜索 (L3)"]
-        S3["S3: 周期环形图算子融合搜索 (L3.1-L3.4)\n构造 Layer[L].Tail -> Layer[L+1].Head 周期边\n硬屏障切分 + SRAM/凸性剪枝 + DP精确寻优"]
-        G2{"G2 核验:\n总DRAM流量 Q_DRAM 严格下降?\n峰值激活显存 <= L0.3 预算?\n子图满足 UB/L1 容量约束?"}
+        S3["S3: 多分支周期环形图 Order-Ideal 精确 DP (L3.1-L3.4)\nLayer[L].Tail -> Layer[L+1].Head 周期边(含无屏障循环切点)\n多GEMM/n_split/SRAM/2层凸性剪枝 + 延迟优先字典序DP"]
+        G2{"G2 核验:\n总DRAM字节严格下降 & 无环?\n子图满足 UB/L1 容量 & 峰值激活受控?"}
         S3 --> G2
     end
 
     G2 -- "FAIL 容不下或无收益: 调整量化/粒度" --> S2
     G2 -- "PASS (03_fusion_plan.json)" --> S4
 
-    subgraph P3 ["Phase 3: 变长形态选型与单算子微架构实现 (L4.2a + L2)"]
-        S4["S4: 变长分布算子形态筛选 (L4.2 + L2.2)\n基于 P(B,S) 求 Expected Regret 最小的 m 个核心变体\n确定拐点 B_cross 与访问模式特化方案"]
-        S5["S5: Ascend C / 算子微架构实现 (L2.1-L2.4)\n1:2 AIC-AIV协同 + N级多缓冲 + 24/48核波次均衡\nTile/跨核/算子级同步卫生 + Zero-D2H-Sync"]
-        G3{"G3 核验:\n单算子数值 L2_Rel/CosSim 达标?\n边界压测(多轮迭代/超核数)无竞态?\n实测耗时接近 L0.1 T_op 且击败厂商库?"}
+    subgraph P3 ["Phase 3: 变长形态选型、实机微架构实现与标定 (L4.2a + L2)"]
+        S4["S4: 变长分布算子形态筛选与可执行计划编译 (L4.2 + plan_dispatch)\n求 Expected Regret 最小变体 + 绑定可执行后端核"]
+        S5["S5: Ascend C 微架构实现与实机微基准标定 (L2.1-L2.4)\n纯AIC/纯AIV/1:2 CV-Mix + N级多缓冲 + 24/48核波次均衡\nTile/跨核同步卫生 + Zero-D2H-Sync + 真实910B2C计时/精度"]
+        G3{"G3 实机核验收:\n单算子数值(非人为放大)达标?\n多轮超核数压测 0 竞态?\n实机 ACLGraph 耗时入库 04_kernel_bench.json?"}
         S4 --> S5 --> G3
     end
 
     G3 -- "FAIL 精度/竞态/慢于基线: 调Tile/N_buf/同步" --> S5
     G3 -- "PASS (04_kernel_bench.json)" --> S6
 
-    subgraph P4 ["Phase 4: 单副本运行时与场景特异性装配 (L4)"]
-        S6["S6: 单副本执行图与场景运行时 (L4.1-L4.4)\nACLGraph捕获(<=G_max) + 变长联合DP分桶/整形\nKV池/前缀克隆/桶边界紧缩 + 四场景专属策略"]
-        G4{"G4 核验:\n48层端到端精度(vs Unfused/vLLM)通过?\n零图捕获同步报错 & PadWaste <= 15%?\nHost气泡占比 <= 10%?"}
+    subgraph P4 ["Phase 4: 计划驱动运行时装配与真机验证 (L4 + plan_dispatch)"]
+        S6["S6: 计划驱动执行图与场景运行时 (L4.1-L4.4 + plan.json)\nExecutionPlan 驱动 ACLGraph 捕图(<=G_max) & 逐桶变体分派\n用户硬锚点优先的实测延迟DP分桶 + KV治理 + 四场景策略"]
+        G4{"G4 核验 (区分离线规划 vs --strict-live 发布):\n上游 G3 已过 & 真实权重全词表/近似平局精度达标?\nDispatchAuditLog 与设备 Trace 对账一致?\n零图捕获同步报错 & PadWaste<=15% & Host<=10%?"}
         S6 --> G4
     end
 
-    G4 -- "FAIL 端到端精度漂移" --> S5
-    G4 -- "FAIL PadWaste过高或图溢出" --> S6
-    G4 -- "PASS (05_runtime_config.json)" --> S7
+    G4 -- "FAIL 端到端精度漂移或核回退" --> S5
+    G4 -- "FAIL PadWaste过高/图溢出/未实测" --> S6
+    G4 -- "PASS (05_runtime_config.json + execution_plan.json)" --> S7
 
-    subgraph P5 ["Phase 5: 多卡通信重叠、负载均衡与全链路审计 (L5.2-L5.4)"]
-        S7["S7: 多卡系统装配与公平压测 (L5.2-L5.4)\n零跨DP锁步 + 词表切分规约 + 通信重叠\n多维负载路由/热专家均衡 + 端口/NUMA隔离 + PD决策"]
-        G5{"G5 核验:\n真实权重公平对比(无Dummy路由偏斜)?\n多卡扩展效率 & 副本负载不均 <= 10%?\n满足目标 TTFT / TPOT / 吞吐 SLA?"}
+    subgraph P5 ["Phase 5: 实机端到端优化、多卡压测与闭环审计 (L5.2-L5.4)"]
+        S7["S7: 实机多卡压测、PMU 整数口径对账与公平审计 (L5.2-L5.4)\n同权重/同输入/同口径离线+在线基线对照\n采集 msprof(整数bytes+同统计范围) + 保留形状/独立轨迹回放"]
+        G5{"G5 实机门禁:\n06报告非空 & 真实权重同协议公平对比?\n副本不均<=10% & TTFT/TPOT/吞吐SLA全达标?"}
         S7 --> G5
     end
 
-    G5 -- "FAIL 负载不均/端口/通信税过高" --> S7
+    G5 -- "FAIL 负载不均/端口/通信税/SLA未达" --> S7
     G5 -- "PASS 进诊断收敛门禁" --> G6
 
-    G6{"G6 闭环收敛门禁:\nWall-Clock 达 L0 T_SOL 效率阈值\n或进入边际收益递减?"}
-    G6 -- "未收敛: 进入瓶颈诊断路由器" --> Diag["瓶颈根因路由 (msprof + 计时拆解)"]
-    Diag -- "访存/量化未吃满" --> S2
-    Diag -- "中间激活DRAM过多" --> S3
-    Diag -- "单算子离T_op太远" --> S5
-    Diag -- "Pad/Host/长尾占比高" --> S6
+    G6{"G6 闭环收敛与发布门禁:\n上游 G5 PASS & 遥测完整非空\n贴近 L0 参照上限或进入边际递减?"}
+    G6 -- "未收敛: 进入同口径瓶颈诊断路由" --> Diag["瓶颈根因路由 (整数bytes同范围PMU + 计时拆解)"]
+    Diag -- "需降理论下界" --> S2
+    Diag -- "实测DRAM同范围>1.15x" --> S3
+    Diag -- "单核/局部序列效率低" --> S5
+    Diag -- "Pad/Host/长尾/桶偏差高" --> S6
     Diag -- "通信/副本木桶占比高" --> S7
-    G6 -- "收敛达标" --> Done(["输出: 最优引擎 + 06_e2e_audit_report.json"])
+    G6 -- "G0-G6 全项实测 PASS" --> Done(["发布交付: 锁版引擎 + plan.json + 06_e2e_audit_report.json"])
 ```
 
 ---
@@ -209,24 +210,25 @@ $$T_{\text{op}}(v,\mathbf{t})=\max(T_{\text{mem}},T_{\text{cube}},T_{\text{vec}}
 $$T_{\text{link}}(M) = \alpha_{\text{link}} + \frac{M}{BW_{\text{link}}}$$
 当 `TP = PP = EP = 1` 时通信耗时恒为 `0 ms`；跨 `SYS/PHB/RoCE` 严禁部署 `TP AllReduce` 或 `EP All-to-All`。
 
-### `L3` 周期环形图融合寻优
-将 `Layer[L].Tail` 连回绕边至 `Layer[L+1].Head`，按硬屏障（`Attention`、`TP AllReduce`、`MoE Routing`）切分为 3~5 个独立短链；经 SRAM 与凸性剪枝后（通常 ~50–120 个合法子图），以动态规划求全局最优划分 $\mathcal{P}^*$，联合最小化 $Q_{\text{DRAM}}(\mathcal{P})$ 与 $T_{\text{SOL}}(\mathcal{P})$ 并校核峰值激活显存 $M_{\text{peak\_act}}$ 下降。
+### `L3` 多分支周期环形图 Order-Ideal 精确融合寻优
+将 `Layer[L].Tail` 连回绕边至 `Layer[L+1].Head`，在真实多分支张量超边 DAG 上按硬屏障切段（无屏障周期环枚举全部循环切点），经弱连通、2 层展开凸性、多 GEMM/`n_split` 统一归约规则与 SRAM 容量剪枝后，在 Order-Ideal 格上以精确 DP 求解字典序最小目标 `(sum(T_op + t_launch), sum(Q_DRAM_fused), num_kernels)`；峰值激活显存作为另行核验指标，底层统一存整数字节与统计范围（`transformer_layers_only` vs `full_step`）供 PMU 精确对账。
 
 ### `L4.2` 变长分布 Expected Regret 算子筛选与联合分桶
 1. 选出至多 $m$ 个核心算子变体 $\mathcal{K}' \subseteq \mathcal{K}$：
    $$\min_{|\mathcal{K}'|\le m}\;\mathbb{E}_{\mathbf{x}\sim P}\!\left[\min_{k\in\mathcal{K}'}T(k,\mathbf{x}) - \min_{k\in\mathcal{K}}T(k,\mathbf{x})\right]$$
-2. 受硬件静态图上限 $G_{\max}$（如 7）约束，联合求解最优桶集合 $\mathcal{B}^*$ 与每桶绑定的最优算子变体 $k(b)$（强制包含拐点 $B_{\text{cross}}$）：
-   $$\min_{\substack{|\mathcal{B}|\le G_{\max} \\ k:\,\mathcal{B}\to\mathcal{K}'}}\;\mathbb{E}_{(B,\mathbf{S})\sim P}\!\left[T\!\left(k(\lceil B\rceil_{\mathcal{B}}),\;\lceil B\rceil_{\mathcal{B}},\;\mathbf{S}\right)\right]$$
+2. 受硬件静态图上限 $G_{\max}$（如 7）与用户硬锚点约束（用户 `mandatory_buckets` 严格优先于自动拐点，且在所有可行 $1 \le k \le G_{\max}$ 中取全局最小，兼容非单调耗时），联合求解最优桶集合 $\mathcal{B}^*$ 与每桶绑定的最优算子变体 $k(b)$，并编译为 `ExecutionPlan` 经 `plan_dispatch.py` 驱动实机分派与 `DispatchAuditLog` 核验。
 
 ---
 
-## 四、跨节点状态总线与硬门禁速查表
+## 四、跨节点状态总线与硬门禁速查表（区分离线规划 vs `--strict-live` 发布验收）
+
+> **验收分级铁律**：离线演示（`run-demo`）仅校验结构合法性与离线规划一致性，未实测项必须标为 `PENDING_LIVE_RUN` / `NOT_RUN`；真正发布验收必须通过 **`--strict-live`**（要求 `G0` 实机探测、`G1` 实测质量、`G3` 实机核压测、`G4` 上游 G3+实测端到端精度与 `DispatchAuditLog`、`G5` 非空公平压测含吞吐 SLA、`G6` 上游 G5+同口径整数字节 PMU 收敛全部 PASS）。
 
 | 阶段 | 状态文件 | 门禁 | 关键硬核验项 | FAIL 回退目标 |
 | :---: | :--- | :---: | :--- | :---: |
-| `S0` | `00_hw_profile.json` | `G0` | HBM 带宽校准、HCCS 岛拓扑完整、单卡容量边界无误 | `S0` |
-| `S1–S2` | `01_parallel_plan.json`, `02_precision_dag.json` | `G1` | 显存 $\le 92\%$、零跨慢链 TP/EP、真实权重/无 Shape 断崖、精度预检通过 | `S1` / `S2` |
-| `S3` | `03_fusion_plan.json` | `G2` | $Q_{\text{DRAM}}^{\text{ref}}$ 严格下降、SRAM/无环合规、峰值激活显存受控 | `S2` / `S3` |
-| `S4–S5` | `04_kernel_bench.json` | `G3` | 单算子 CosSim/L2 达标、超核数/多轮压测 0 竞态、击败厂商库、Zero-D2H-Sync | `S5` |
-| `S6` | `05_runtime_config.json` | `G4` | 48 层 3 级精度校验通过、图数 $\le G_{\max}$、`PadWaste <= 15%`、Host 气泡 $\le 10\%$ | `S5` / `S6` |
-| `S7` | `06_e2e_audit_report.json` | `G5` / `G6` | 真实权重公平对比、副本负载不均 $\le 10\%$、SLA 达成且贴近 `L0` SOL 或走诊断路由 | 诊断路由器 |
+| `S0` | `00_hw_profile.json` | `G0` | HBM 带宽/拓扑解析；`--live-npu` 或 `--strict-live` 下禁止静默回退预设 | `S0` |
+| `S1–S2` | `01_parallel_plan`, `01b_matrix`, `02_precision_dag` | `G1` | 显存 $\le 92\%$ & `max_B >= target_batch_local`、零跨慢链、`--lossless-only` 无冲突、无 Shape 断崖 | `S1` / `S2` |
+| `S3` | `03_fusion_plan.json` | `G2` | 整数字节 `Q_DRAM` 严格下降、2 层凸性/多 GEMM/`n_split`/SRAM 合规 | `S2` / `S3` |
+| `S4–S5` | `04_kernel_bench.json` | `G3` | 未人为放大随机权重的精确核校验、超核数多轮 0 竞态、实机 ACLGraph 耗时入库、Zero-D2H-Sync | `S5` |
+| `S6` | `05_runtime_config.json` + `execution_plan.json` | `G4` | 桶数 $\le G_{\max}$、投机加速 $\ge 1.10\times$、`PadWaste <= 15%`、`Host <= 10%`；`--strict-live` 要求 G3 PASS + 真实权重全词表/近似平局精度 + `DispatchAuditLog` | `S5` / `S6` |
+| `S7` | `06_e2e_audit_report.json` | `G5` / `G6` | 报告非空、真实权重同口径对比、负载不均 $\le 10\%$、TTFT/TPOT/吞吐 SLA 达标、`G5 PASS` + 同范围整数字节 PMU 收敛 | `S7` / 诊断路由器 |

@@ -13,8 +13,8 @@ from hw_opt_framework.schemas import (
 )
 
 
-def validate_g0(run_dir: str | Path) -> GateResult:
-    """G0: Verify S0 (L0 hardware profile, HCCS islands, and capacity bounds)."""
+def validate_g0(run_dir: str | Path, strict_live: bool = False) -> GateResult:
+    """G0: Verify S0 (L0 hardware profile, HCCS islands, capacity bounds & live provenance)."""
     p = Path(run_dir) / "00_hw_profile.json"
     if not p.exists():
         return GateResult(
@@ -27,6 +27,7 @@ def validate_g0(run_dir: str | Path) -> GateResult:
     d = load_json(p)
     hw = d["hardware"]
     topo = d["topology"]
+    prov = d.get("probe_provenance", {})
     checks = [
         GateCheckItem(
             "hbm_bandwidth_positive",
@@ -53,18 +54,34 @@ def validate_g0(run_dir: str | Path) -> GateResult:
             ">= 1",
         ),
     ]
+    if prov.get("live_requested", False) or strict_live:
+        live_ok = bool(prov.get("live_topo_ok", False)) and bool(prov.get("live_bw_ok", False))
+        missing = prov.get("missing_live_items", [])
+        if not live_ok and not missing:
+            missing = ["live NPU topology and/or HBM bandwidth (currently preset)"]
+        checks.append(
+            GateCheckItem(
+                "live_npu_probe_verified",
+                live_ok,
+                f"source={prov.get('source', topo.get('source', 'preset'))}, live_topo={prov.get('live_topo_ok', False)}, live_bw={prov.get('live_bw_ok', False)}",
+                "live_topo_ok & live_bw_ok == True",
+                detail=f"UNVERIFIED missing: {', '.join(missing)}" if missing else "",
+            )
+        )
     passed = all(c.passed for c in checks)
     return GateResult(
         gate_id="G0",
         passed=passed,
         checks=checks,
         rollback_target=None if passed else "S0",
-        remediation=[] if passed else ["Re-run L0 probe with valid npu-smi topo & hardware specs."],
+        remediation=[]
+        if passed
+        else ["Re-run L0 probe on a live Ascend NPU node (with working npu-smi & torch_npu) to verify hardware specs."],
     )
 
 
-def validate_g1(run_dir: str | Path) -> GateResult:
-    """G1: Verify S1 (L5.1 parallelism & slow-link check) + S2 (L1 precision/cliffs/real-weights)."""
+def validate_g1(run_dir: str | Path, strict_live: bool = False) -> GateResult:
+    """G1: Verify S1 (L5.1 parallelism, target capacity, slow-link) + S2 (L1 precision/cliffs/constraints)."""
     rdir = Path(run_dir)
     p1_path = rdir / "01_parallel_plan.json"
     p2_path = rdir / "02_precision_dag.json"
@@ -83,12 +100,18 @@ def validate_g1(run_dir: str | Path) -> GateResult:
             rollback_target="S1",
             remediation=["Run `python -m hw_opt_framework plan-s1-s2` first."],
         )
-    p1 = load_json(p1_path)["parallel_plan"]
+    p1_blob = load_json(p1_path)
+    p1 = p1_blob["parallel_plan"]
+    target_wl = p1_blob.get("target_workload", {})
+    target_b = int(target_wl.get("batch_local", 0))
     p2 = load_json(p2_path)
+    prec = p2.get("precision", {})
     cliffs = p2.get("vendor_shape_cliffs", [])
     qcheck = p2.get("quant_precheck", {})
 
     mem_ok = p1["peak_mem_fraction"] <= 0.92 and p1["kv_avail_gb_per_rank"] > 1.0
+    max_b_cap = int(p1.get("max_batch_at_target_seq", 0))
+    target_b_ok = (target_b <= 0) or (max_b_cap >= target_b)
     topo_ok = not p1["crosses_slow_link"]
     cliff_ok = len(cliffs) == 0
     real_w_ok = bool(qcheck.get("use_real_weights", False))
@@ -100,6 +123,17 @@ def validate_g1(run_dir: str | Path) -> GateResult:
             mem_ok,
             f"frac={p1['peak_mem_fraction']:.3f}, kv_avail={p1['kv_avail_gb_per_rank']}GB",
             "frac<=0.92 & kv_avail>1.0GB",
+        ),
+        GateCheckItem(
+            "target_batch_fits_kv_capacity",
+            target_b_ok,
+            f"max_B@max_S={max_b_cap}, target_batch_local={target_b}",
+            f"max_B >= {target_b}" if target_b > 0 else "N/A",
+            detail=(
+                f"KV capacity shortfall: only fits {max_b_cap} full-length sequences vs requested {target_b}."
+                if not target_b_ok
+                else ""
+            ),
         ),
         GateCheckItem(
             "no_cross_slow_link_tp_ep",
@@ -123,11 +157,24 @@ def validate_g1(run_dir: str | Path) -> GateResult:
         GateCheckItem(
             "quant_precheck_cossim",
             cossim_ok,
-            f"{qcheck.get('cossim', 0.0):.4f}",
+            f"{qcheck.get('cossim', 0.0):.4f} ({qcheck.get('measurement_source', 'offline_estimate')})",
             ">= 0.9900",
         ),
     ]
-    # Optional S1b Technique Decision Matrix audit (when present)
+    if strict_live:
+        src = str(qcheck.get("measurement_source", "PENDING_LIVE_RUN"))
+        live_q_ok = src == "live_measured"
+        checks.append(
+            GateCheckItem(
+                "quant_precheck_live_verified",
+                live_q_ok,
+                src,
+                "live_measured",
+                detail="Run real-weight quality audit before release acceptance." if not live_q_ok else "",
+            )
+        )
+
+    # Optional S1b Technique Decision Matrix audit (when present) + lossless_only consistency check
     tm_path = rdir / "01b_technique_matrix.json"
     tm_ok = True
     if tm_path.exists():
@@ -136,7 +183,16 @@ def validate_g1(run_dir: str | Path) -> GateResult:
         accounted = sum(int(counts.get(k, 0)) for k in ("ADOPTED", "REJECTED", "BLOCKED"))
         total = int(tm.get("total_registered_techniques", 0))
         arch_inv = bool(tm.get("exact_architecture_invariant", False))
-        viols = tm.get("unresolved_violations", [])
+        viols = list(tm.get("unresolved_violations", []))
+        is_s2_quant = (
+            int(prec.get("attn_weight_bits", 16)) < 16
+            or int(prec.get("moe_weight_bits", 16)) < 16
+            or int(prec.get("lm_head_bits", 16)) < 16
+        )
+        if "standard_weight_act_quant" in tm.get("blocked_ids", []) and is_s2_quant:
+            viols.append(
+                f"Constraint conflict: 01b blocked quantization (lossless-only), but 02_precision_dag uses '{prec.get('name')}'."
+            )
         tm_ok = arch_inv and (accounted == total and total > 0) and (len(viols) == 0)
         checks.append(
             GateCheckItem(
@@ -151,12 +207,12 @@ def validate_g1(run_dir: str | Path) -> GateResult:
     passed = all(c.passed for c in checks)
     rollback = None
     remediation: List[str] = []
-    if not mem_ok or not topo_ok:
+    if not mem_ok or not target_b_ok or not topo_ok:
         rollback = "S1"
         remediation.append(
-            "Adjust parallelism (S1) or enable quantization (S2): keep TP/EP strictly inside HCCS islands."
+            "Adjust parallelism (S1), KV precision (KV-C8), or max_seq_len/batch_local: target concurrency exceeds HBM KV capacity or crosses slow link."
         )
-    elif not cliff_ok or not real_w_ok or not cossim_ok or not tm_ok:
+    elif not cliff_ok or not real_w_ok or not cossim_ok or not tm_ok or not passed:
         rollback = "S2"
         remediation.append(
             "Fix L1 precision/cliffs or technique matrix dependency/architecture violations before proceeding to S3."
@@ -282,7 +338,7 @@ def validate_g3(run_dir: str | Path) -> GateResult:
     )
 
 
-def validate_g4(run_dir: str | Path) -> GateResult:
+def validate_g4(run_dir: str | Path, strict_live: bool = False) -> GateResult:
     """G4: Verify S6 (L4 ACLGraph ceiling, PadWaste<=15%, Host bubble<=10%, 3-level e2e accuracy)."""
     rdir = Path(run_dir)
     p5_path = rdir / "05_runtime_config.json"
@@ -307,7 +363,7 @@ def validate_g4(run_dir: str | Path) -> GateResult:
     host_ok = float(rv.get("host_bubble_pct", 100.0)) <= 10.0
     sd_active = bool(sd.get("active", False))
     sd_ok = (not sd_active) or (
-        bool(sd.get("fits_hbm", False)) and float(sd.get("predicted_speedup", 0.0)) >= 1.0
+        bool(sd.get("fits_hbm", False)) and float(sd.get("predicted_speedup", 0.0)) >= 1.10
     )
     acc_ok = (
         float(acc.get("level1_48layer_cossim", 0.0)) >= 0.992
@@ -324,26 +380,53 @@ def validate_g4(run_dir: str | Path) -> GateResult:
             "speculative_decoding_soundness",
             sd_ok,
             f"active={sd_active}, speedup={sd.get('predicted_speedup', 1.0)}x, fits_hbm={sd.get('fits_hbm', True)}",
-            "inactive OR (speedup >= 1.0x & fits_hbm)",
+            "inactive OR (speedup >= 1.10x & fits_hbm)",
             detail=str(sd.get("decision_reason", "")) if not sd_ok else "",
         ),
         GateCheckItem(
             "e2e_3level_accuracy_passed",
             acc_ok,
-            f"L1_Cos={acc.get('level1_48layer_cossim')}, L2_CB={acc.get('level2_cb_invariance_passed')}, L3_Top1={acc.get('level3_vllm_step0_top1_match_pct')}%",
+            f"L1_Cos={acc.get('level1_48layer_cossim')}, L2_CB={acc.get('level2_cb_invariance_passed')}, L3_Top1={acc.get('level3_vllm_step0_top1_match_pct')}%, status={acc.get('status', 'offline')}",
             "L1>=0.992 & L2=True & L3>=90%",
         ),
     ]
+    g3_ok = True
+    live_acc_ok = True
+    if strict_live:
+        g3_res = validate_g3(rdir)
+        g3_ok = g3_res.passed
+        acc_status = str(acc.get("status", "PENDING_LIVE_RUN"))
+        live_acc_ok = acc_status not in ("PENDING_LIVE_RUN", "UNVERIFIED", "")
+        checks.append(
+            GateCheckItem(
+                "upstream_g3_kernels_verified",
+                g3_ok,
+                "PASS" if g3_ok else "NOT_RUN/FAIL",
+                "G3 PASS before live G4 acceptance",
+            )
+        )
+        checks.append(
+            GateCheckItem(
+                "e2e_accuracy_live_verified",
+                live_acc_ok,
+                acc_status,
+                "status != PENDING_LIVE_RUN",
+            )
+        )
+
     passed = all(c.passed for c in checks)
     rollback = None
     remediation: List[str] = []
-    if not acc_ok:
+    if not g3_ok:
         rollback = "S5"
-        remediation.append("End-to-end accuracy regression: roll back to S5 (L2) to isolate drifting kernel.")
+        remediation.append("Strict live G4 requires passing G3 kernel microbenchmarks first (`04_kernel_bench.json`).")
+    elif not acc_ok or not live_acc_ok:
+        rollback = "S5"
+        remediation.append("End-to-end accuracy unverified or regressed: run live accuracy audit and isolate drifting kernel.")
     elif not sd_ok:
         rollback = "S6"
         remediation.append(
-            "Speculative Decoding produces negative speedup or HBM overflow in this regime: "
+            "Speculative Decoding produces speedup < 1.10x or HBM overflow in this regime: "
             "set --spec-decode auto/off, increase accept_rate/task fit, or quantize draft model."
         )
     elif not passed:
@@ -358,8 +441,8 @@ def validate_g4(run_dir: str | Path) -> GateResult:
     )
 
 
-def validate_g5(run_dir: str | Path) -> GateResult:
-    """G5: Verify S7 (L5 fairness audit, replica load imbalance<=10%, zero cross-DP lockstep, SLA)."""
+def validate_g5(run_dir: str | Path, strict_live: bool = False) -> GateResult:
+    """G5: Verify S7 (L5 fairness audit, replica load imbalance<=10%, zero cross-DP lockstep, SLA incl. throughput)."""
     p6_path = Path(run_dir) / "06_e2e_audit_report.json"
     if not p6_path.exists():
         return GateResult(
@@ -370,6 +453,21 @@ def validate_g5(run_dir: str | Path) -> GateResult:
             remediation=["Run full multi-card benchmark + msprof audit and write `06_e2e_audit_report.json`."],
         )
     rep = load_json(p6_path)
+    if not rep or not rep.get("fairness_audit") or not rep.get("sla_check"):
+        return GateResult(
+            gate_id="G5",
+            passed=False,
+            checks=[
+                GateCheckItem(
+                    "audit_report_populated",
+                    False,
+                    "empty or missing required sections",
+                    "non-empty fairness_audit, multi_card_metrics, sla_check, telemetry",
+                )
+            ],
+            rollback_target="S7",
+            remediation=["Populate real benchmark telemetry & fairness audit in `06_e2e_audit_report.json`."],
+        )
     fair = rep.get("fairness_audit", {})
     mc = rep.get("multi_card_metrics", {})
     sla = rep.get("sla_check", {})
@@ -379,13 +477,20 @@ def validate_g5(run_dir: str | Path) -> GateResult:
     )
     imb_ok = float(mc.get("replica_load_imbalance_pct", 100.0)) <= 10.0
     no_lockstep = bool(mc.get("zero_cross_dp_lockstep", False))
-    sla_ok = bool(sla.get("ttft_met", False)) and bool(sla.get("tpot_met", False))
+    tput_val = sla.get("throughput_met", "N/A")
+    tput_ok = True if tput_val in ("N/A", None) else bool(tput_val)
+    sla_ok = bool(sla.get("ttft_met", False)) and bool(sla.get("tpot_met", False)) and tput_ok
 
     checks = [
         GateCheckItem("fairness_real_weights_and_protocol", fair_ok, str(fair), "both True"),
         GateCheckItem("replica_load_imbalance", imb_ok, f"{mc.get('replica_load_imbalance_pct')}%", "<= 10.0%"),
         GateCheckItem("zero_cross_dp_lockstep", no_lockstep, str(no_lockstep), "True"),
-        GateCheckItem("target_sla_met", sla_ok, str(sla), "ttft_met & tpot_met == True"),
+        GateCheckItem(
+            "target_sla_met",
+            sla_ok,
+            str(sla),
+            "ttft_met & tpot_met == True (and throughput_met if specified)",
+        ),
     ]
     passed = all(c.passed for c in checks)
     return GateResult(
@@ -395,28 +500,84 @@ def validate_g5(run_dir: str | Path) -> GateResult:
         rollback_target=None if passed else "S7",
         remediation=[]
         if passed
-        else ["Resolve fairness/multi-card imbalance/lockstep issues in S7 (L5.2-L5.3) before G6 diagnosis."],
+        else ["Resolve fairness/multi-card imbalance/lockstep/SLA issues in S7 (L5.2-L5.3) before G6 diagnosis."],
     )
+
+
+def _compute_scope_matched_dram_ref(rdir: Path, p3: Dict[str, object], tel: Dict[str, object]) -> tuple[float, float, str]:
+    """Reconcile actual vs reference DRAM traffic using matching integer bytes & scope (eliminating GiB vs GB bugs!)."""
+    m3 = p3["metrics"]
+    layers_bytes_ref = int(
+        m3.get("full_model_layers_dram_bytes_fused_ref")
+        or (int(m3["layer_dram_bytes_fused_ref"]) * int(m3.get("num_layers", 48)))
+    )
+    scope = str(tel.get("dram_scope", "")).strip()
+
+    lm_bytes_ref = int(tel.get("lm_head_dram_bytes_ref", 0))
+    if scope == "full_step" and lm_bytes_ref <= 0:
+        p0_path = rdir / "00_hw_profile.json"
+        p2_path = rdir / "02_precision_dag.json"
+        if p0_path.exists() and p2_path.exists():
+            mod = load_json(p0_path).get("model", {})
+            prec = load_json(p2_path).get("precision", {})
+            h = int(mod.get("hidden_size", 0))
+            v = int(mod.get("vocab_size", 0))
+            lm_bits = int(prec.get("lm_head_bits", 16))
+            lm_bytes_ref = int(h * v * (lm_bits / 8.0))
+
+    if "msprof_actual_dram_bytes_per_step" in tel:
+        actual_b = float(tel["msprof_actual_dram_bytes_per_step"])
+        ref_b = float(layers_bytes_ref + (lm_bytes_ref if scope == "full_step" else 0))
+        return actual_b / 1e9, ref_b / 1e9, (scope or "transformer_layers_only") + "_bytes"
+
+    if scope == "full_step":
+        ref_gb_dec = (layers_bytes_ref + lm_bytes_ref) / 1e9
+        actual_gb = float(tel.get("msprof_actual_dram_gb_per_step", ref_gb_dec))
+        return actual_gb, ref_gb_dec, "full_step_decimal_gb"
+    if scope == "transformer_layers_only":
+        ref_gb_dec = layers_bytes_ref / 1e9
+        actual_gb = float(tel.get("msprof_actual_dram_gb_per_step", ref_gb_dec))
+        return actual_gb, ref_gb_dec, "transformer_layers_only_decimal_gb"
+
+    q_ref_legacy = float(m3["full_model_dram_gb_fused_ref"])
+    q_actual_legacy = float(tel.get("msprof_actual_dram_gb_per_step", q_ref_legacy))
+    return q_actual_legacy, q_ref_legacy, "legacy_gib_48l"
 
 
 def diagnose_bottleneck(run_dir: str | Path) -> DiagnosisResult:
     """G6 Closed-Loop Bottleneck Diagnosis Router (Diagram C).
 
-    Routes real Wall-Clock + msprof telemetry to the EXACT responsible layer/node:
-      1. Comm / Sync / Replica idle > 15%            -> S1/S7 (L5)
-      2. Host bubble > 10% | PadWaste > 15% | Tail   -> S6 (L4)
-      3. msprof Q_actual > 1.15 * Q_DRAM_ref         -> S3 (L3)
-      4. HBM BW util < 75% (or Compute util < 65%)   -> S5 (L2)
-      5. Near L0 SOL yet SLA still unmet             -> S2/S6 (L1 quant / MTP / L5 scale-out)
-      6. Otherwise                                   -> G6 CONVERGED
+    Rejects empty/missing telemetry (never falsely converges!) and compares PMU traffic using
+    matched byte units & scope before routing to the responsible layer/node.
     """
     rdir = Path(run_dir)
-    rep = load_json(rdir / "06_e2e_audit_report.json")
-    p3 = load_json(rdir / "03_fusion_plan.json")
+    p6_path = rdir / "06_e2e_audit_report.json"
+    p3_path = rdir / "03_fusion_plan.json"
+    if not p6_path.exists() or not p3_path.exists():
+        return DiagnosisResult(
+            converged=False,
+            primary_bottleneck="UNVERIFIED: missing 06_e2e_audit_report.json or 03_fusion_plan.json",
+            rollback_node="S7",
+            layer_tag="UNVERIFIED",
+            evidence={"p6_exists": p6_path.exists(), "p3_exists": p3_path.exists()},
+            recommended_actions=["Run live benchmark + msprof profiling to populate `06_e2e_audit_report.json`."],
+        )
 
+    rep = load_json(p6_path)
+    p3 = load_json(p3_path)
     tel = rep.get("telemetry", {})
     sla = rep.get("sla_check", {})
-    q_ref_gb = float(p3["metrics"]["full_model_dram_gb_fused_ref"])
+    if not rep or not tel or not sla:
+        return DiagnosisResult(
+            converged=False,
+            primary_bottleneck="UNVERIFIED: empty telemetry or sla_check in 06_e2e_audit_report.json",
+            rollback_node="S7",
+            layer_tag="UNVERIFIED",
+            evidence={"has_telemetry": bool(tel), "has_sla_check": bool(sla)},
+            recommended_actions=["Populate real Wall-Clock & msprof telemetry before running G6 diagnosis."],
+        )
+
+    q_actual_gb, q_ref_gb, dram_scope_used = _compute_scope_matched_dram_ref(rdir, p3, tel)
 
     comm_idle_pct = float(tel.get("comm_and_replica_idle_pct", 0.0))
     replica_imbalance_pct = float(
@@ -425,12 +586,13 @@ def diagnose_bottleneck(run_dir: str | Path) -> DiagnosisResult:
     host_bubble_pct = float(tel.get("host_bubble_pct", 0.0))
     pad_waste_pct = float(tel.get("pad_waste_pct", 0.0))
     straggler_pct = float(tel.get("straggler_tail_pct", 0.0))
-    q_actual_gb = float(tel.get("msprof_actual_dram_gb_per_step", q_ref_gb))
     dram_ratio = q_actual_gb / max(1e-9, q_ref_gb)
     bw_util_pct = float(tel.get("effective_hbm_bw_util_pct", 80.0))
     compute_util_pct = float(tel.get("effective_compute_util_pct", 70.0))
     is_compute_bound = bool(tel.get("is_compute_bound", False))
-    sla_met = bool(sla.get("ttft_met", True)) and bool(sla.get("tpot_met", True))
+    tput_val = sla.get("throughput_met", "N/A")
+    tput_ok = True if tput_val in ("N/A", None) else bool(tput_val)
+    sla_met = bool(sla.get("ttft_met", False)) and bool(sla.get("tpot_met", False)) and tput_ok
 
     evidence = {
         "comm_and_replica_idle_pct": comm_idle_pct,
@@ -438,6 +600,7 @@ def diagnose_bottleneck(run_dir: str | Path) -> DiagnosisResult:
         "host_bubble_pct": host_bubble_pct,
         "pad_waste_pct": pad_waste_pct,
         "straggler_tail_pct": straggler_pct,
+        "dram_scope_used": dram_scope_used,
         "msprof_actual_dram_gb": round(q_actual_gb, 4),
         "l3_q_dram_ref_gb": round(q_ref_gb, 4),
         "dram_actual_over_ref": round(dram_ratio, 3),
@@ -540,34 +703,45 @@ def diagnose_bottleneck(run_dir: str | Path) -> DiagnosisResult:
     )
 
 
-def validate_gate(run_dir: str | Path, gate_id: str) -> GateResult:
-    """Dispatch validation for G0..G6."""
+def validate_gate(run_dir: str | Path, gate_id: str, strict_live: bool = False) -> GateResult:
+    """Dispatch validation for G0..G6 (use `strict_live=True` for release acceptance!)."""
     g = gate_id.upper()
-    dispatch = {
-        "G0": validate_g0,
-        "G1": validate_g1,
-        "G2": validate_g2,
-        "G3": validate_g3,
-        "G4": validate_g4,
-        "G5": validate_g5,
-    }
+    if g == "G0":
+        return validate_g0(run_dir, strict_live=strict_live)
+    if g == "G1":
+        return validate_g1(run_dir, strict_live=strict_live)
+    if g == "G2":
+        return validate_g2(run_dir)
+    if g == "G3":
+        return validate_g3(run_dir)
+    if g == "G4":
+        return validate_g4(run_dir, strict_live=strict_live)
+    if g == "G5":
+        return validate_g5(run_dir, strict_live=strict_live)
     if g == "G6":
+        g5_res = validate_g5(run_dir, strict_live=strict_live)
         diag = diagnose_bottleneck(run_dir)
+        g6_passed = g5_res.passed and diag.converged
+        checks = [
+            GateCheckItem(
+                "upstream_g5_passed",
+                g5_res.passed,
+                "PASS" if g5_res.passed else "FAIL",
+                "G5 PASS required before G6 release",
+            ),
+            GateCheckItem(
+                "closed_loop_convergence",
+                diag.converged,
+                diag.primary_bottleneck,
+                "converged == True",
+                detail=str(diag.evidence),
+            ),
+        ]
         return GateResult(
             gate_id="G6",
-            passed=diag.converged,
-            checks=[
-                GateCheckItem(
-                    "closed_loop_convergence",
-                    diag.converged,
-                    diag.primary_bottleneck,
-                    "converged == True",
-                    detail=str(diag.evidence),
-                )
-            ],
-            rollback_target=diag.rollback_node,
-            remediation=diag.recommended_actions,
+            passed=g6_passed,
+            checks=checks,
+            rollback_target=None if g6_passed else (g5_res.rollback_target if not g5_res.passed else diag.rollback_node),
+            remediation=(g5_res.remediation if not g5_res.passed else []) + (diag.recommended_actions if not diag.converged else []),
         )
-    if g not in dispatch:
-        raise ValueError(f"Unknown gate_id '{gate_id}'. Expected G0..G6.")
-    return dispatch[g](run_dir)
+    raise ValueError(f"Unknown gate_id '{gate_id}'. Expected G0..G6.")

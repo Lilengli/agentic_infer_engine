@@ -166,7 +166,7 @@ def plan_parallelism_s1(
         fits_mem = (
             cap["kv_avail_gb_per_rank"] > 1.0
             and cap["weight_hbm_fraction"] <= 0.92
-            and cap["max_batch_at_target_seq"] >= max(1, target_batch_local // 2)
+            and cap["max_batch_at_target_seq"] >= max(1, target_batch_local)
         )
         groups, forced_cross_island = _pack_groups_within_islands(
             topo.hccs_islands, group_size=tp * ep, num_groups=dp * pp
@@ -1226,6 +1226,9 @@ def run_s1_s2_planning(
     force_ep: Optional[int] = None,
     use_real_weights: bool = True,
     quant_precheck_cossim: float = 0.996,
+    lossless_only: bool = False,
+    precision_explicit: bool = False,
+    quant_precheck_measured: bool = False,
 ) -> Tuple[Dict[str, object], Dict[str, object]]:
     """Execute S1 (L5.1) + S2 (L1 <-> L0) and emit `01_parallel_plan.json` & `02_precision_dag.json`."""
     rdir = Path(run_dir)
@@ -1238,6 +1241,24 @@ def run_s1_s2_planning(
         raise ValueError(
             f"Unknown precision preset '{precision_name}'. Choices: {sorted(PRECISION_PRESETS)}"
         )
+
+    # Resolve user hard constraint `--lossless-only` BEFORE selecting S1/S2 precision!
+    if lossless_only:
+        cand_p = PRECISION_PRESETS[precision_name]
+        is_quant = (
+            cand_p.attn_weight_bits < 16
+            or cand_p.moe_weight_bits < 16
+            or cand_p.lm_head_bits < 16
+            or cand_p.kv_cache_bits < 16
+        )
+        if is_quant:
+            if precision_explicit:
+                raise ValueError(
+                    f"Constraint conflict: --lossless-only forbids quantized precision '{precision_name}'. "
+                    "Use --precision bf16 or omit --lossless-only."
+                )
+            precision_name = "bf16"
+
     precision = PrecisionSpec(**to_dict(PRECISION_PRESETS[precision_name]))
     precision.use_real_weights = use_real_weights
 
@@ -1265,18 +1286,30 @@ def run_s1_s2_planning(
     )
 
     p1 = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "node": "S1",
+        "target_workload": {
+            "batch_local": batch_local,
+            "seq_len": seq_len,
+            "max_seq_len": max_seq_len,
+            "lossless_only": lossless_only,
+        },
         "parallel_plan": to_dict(parallel),
     }
+    is_quant_active = precision.attn_weight_bits < 16 or precision.moe_weight_bits < 16 or precision.lm_head_bits < 16
     p2 = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "node": "S2",
         "precision": to_dict(precision),
         "vendor_shape_cliffs": cliffs,
         "quant_precheck": {
-            "cossim": quant_precheck_cossim if precision.attn_weight_bits < 16 or precision.moe_weight_bits < 16 else 1.0,
+            "cossim": quant_precheck_cossim if is_quant_active else 1.0,
             "use_real_weights": precision.use_real_weights,
+            "measurement_source": (
+                "live_measured"
+                if (quant_precheck_measured or not is_quant_active)
+                else "PENDING_LIVE_RUN"
+            ),
         },
         "dag_summary": dag_summary,
         "ring_dag_nodes": [to_dict(n) for n in nodes],

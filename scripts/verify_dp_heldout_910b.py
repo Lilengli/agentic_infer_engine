@@ -272,7 +272,7 @@ def _run_exp_a_worker(args: argparse.Namespace) -> int:
 
 
 def _run_exp_b_trace_replay(args: argparse.Namespace) -> int:
-    """Measure real 1-step ACLGraph latency across B=1..max_b and replay held-out trace across 3 bucket policies."""
+    """Measure real 910B2C latencies, solve DP, capture REAL ACLGraphs per policy, & replay held-out trace!"""
     import torch
     from musmith_npu.config import Qwen3MoEConfig
     from musmith_npu.dist_utils import destroy_distributed, init_distributed, synchronize
@@ -288,98 +288,148 @@ def _run_exp_b_trace_replay(args: argparse.Namespace) -> int:
     load_qwen3_moe_weights(model, args.model_dir, cfg, ctx, dtype=torch.bfloat16, quant="w8a8", verbose=False)
 
     max_b = args.max_b
-    # 1. Measure real 910B2C single-step decode latency T_meas(b) for every b = 1..max_b + overflow b = max_b+1..max_b+3
+    prefix_len = 512
+
+    def _populate_real_kv_prefixes(w: EnterpriseReplicaWorker) -> None:
+        """Populate real KV cache entries up to `prefix_len` across all slots so FIA scans real KV!"""
+        torch.manual_seed(2027)
+        prompt = torch.randint(100, 10000, (1, prefix_len), dtype=torch.long, device=ctx.device)
+        w.reset_state()
+        _ = w.forward_chunk_prefill(prompt, slot_id=0, start_pos=0, compute_next_token=False)
+        for s in range(1, max_b + 4):
+            w.kv_pool.clone_prefix_slots(0, [s], prefix_len)
+        for s in range(max_b + 4):
+            w._init_slot_mask_after_prefill(s, prefix_len)
+        synchronize(ctx)
+
+    # 1. Measure calibration latency table T_meas(b) (with real populated KV prefixes!) for B=1..max_b+3
     meas_table_ms: Dict[int, float] = {}
     probe_worker = EnterpriseReplicaWorker(
         model=model, cfg=cfg, max_slots=max_b + 4, max_graph_batch=max_b, max_seq_len=1536,
         buckets=[max_b], use_aclgraph=False,
     )
-    print(f"\n>>> [Exp B] Measuring real 910B2C single-step Decode latency for B=1..{max_b + 3} ...", flush=True)
+    _populate_real_kv_prefixes(probe_worker)
+    print(f"\n>>> [Exp B] Calibrating real 910B2C Decode latency (real KV S={prefix_len}) for B=1..{max_b + 3} ...", flush=True)
     for b in range(1, max_b + 4):
         tok_list = [100 + i for i in range(b)]
-        pos_list = [512 for _ in range(b)]
+        pos_list = [prefix_len for _ in range(b)]
         for _ in range(3):
             probe_worker.execute_decode_batch(b, False, tok_list, pos_list)
         synchronize(ctx)
         t0 = time.perf_counter()
-        iters = 20
+        iters = 15
         for _ in range(iters):
             probe_worker.execute_decode_batch(b, False, tok_list, pos_list)
         synchronize(ctx)
         meas_table_ms[b] = round((time.perf_counter() - t0) * 1000.0 / iters, 3)
 
-    # 2. Build 3 bucketing policies (ALL under identical max_graphs=7 budget, NONE sees the held-out trace!):
-    #    Policy 1: Fixed uniform-step buckets
+    # 2. Build 3 bucketing policies under IDENTICAL max_graphs=7 budget & matched anchors=(1,4,8)
+    #    (plus unconstrained MeasuredLat_DP with anchor=(1,) to isolate objective vs anchor effect!)
     fixed_buckets = [1, 2, 4, 8, 16, 24, max_b]
-    #    Policy 2: Current Padding-Only DP (`solve_anchored_optimal_buckets`)
     train_profile = make_enterprise_concurrency_profile(target_mean_local_b=16.0, max_local_b=max_b, std=5.0)
     pad_dp_buckets = solve_anchored_optimal_buckets(train_profile, max_buckets=7, max_batch=max_b, anchors=(1, 4, 8))
-    #    Policy 3: Measured-Latency Joint DP (`solve_joint_dp_buckets` fed with REAL 910B2C timings!)
-    train_samples = [WorkloadSample(batch=b, seq_kv=512, prob=p) for b, p in train_profile.items()]
-    meas_dp = solve_joint_dp_buckets(
+    train_samples = [WorkloadSample(batch=b, seq_kv=prefix_len, prob=p) for b, p in train_profile.items()]
+    meas_dp_anchored = solve_joint_dp_buckets(
+        samples=train_samples,
+        moe_catalog={"Measured_910B_Step": lambda b, _s: meas_table_ms[b] * 1000.0},
+        attn_catalog={"Zero": lambda _b, _s: 0.0},
+        max_graphs=7,
+        mandatory_buckets=[1, 4, 8],
+    )
+    meas_dp_free = solve_joint_dp_buckets(
         samples=train_samples,
         moe_catalog={"Measured_910B_Step": lambda b, _s: meas_table_ms[b] * 1000.0},
         attn_catalog={"Zero": lambda _b, _s: 0.0},
         max_graphs=7,
         mandatory_buckets=[1],
     )
-    lat_dp_buckets = [int(b) for b in meas_dp["optimal_buckets"]]
 
-    # 3. Replay independent held-out trace across all 3 policies (recording exact step latencies & audit logs!)
-    trace = generate_heldout_concurrency_trace(num_steps=2000, max_b=max_b, seed=2027)
+    # 3. LIVE ACLGraph replay of independent held-out trace (400 live NPU steps per policy!)
+    trace = generate_heldout_concurrency_trace(num_steps=args.trace_steps, max_b=max_b, seed=2027)
     policies = [
         ("Fixed_Step_7Bkt", fixed_buckets),
         ("Padding_DP_7Bkt", pad_dp_buckets),
-        ("MeasuredLat_DP_7Bkt", lat_dp_buckets),
+        ("MeasLat_DP_Anch", [int(b) for b in meas_dp_anchored["optimal_buckets"]]),
+        ("MeasLat_DP_Free", [int(b) for b in meas_dp_free["optimal_buckets"]]),
     ]
 
-    print("\n" + "=" * 110)
-    print(f"=== [Exp B] Independent Held-Out Concurrency Trace Replay (2000 steps, max_graphs=7, real 910B2C timings) ===")
-    print("=" * 110)
+    print("\n" + "=" * 124)
+    print(f"=== [Exp B] LIVE ACLGraph Held-Out Trace Replay ({len(trace)} real NPU steps, KV S={prefix_len}, max_graphs=7) ===")
+    print("=" * 124)
     print(
-        f"{'Policy':<20} | {'Buckets':<26} | {'Total(s)':>8} | {'Tok/s':>8} | {'P50(ms)':>7} | {'P99(ms)':>7} | {'Pad%':>6} | {'Ovf%'}"
+        f"{'Policy':<18} | {'Buckets':<26} | {'Live(s)':>7} | {'Pred(s)':>7} | {'Tok/s':>7} | {'P50(ms)':>7} | {'P99(ms)':>7} | {'Pad%':>5} | {'Ovf%'}"
     )
-    print("-" * 110)
+    print("-" * 124)
 
     replay_summary = []
     for pname, bkts in policies:
-        step_ms_list = []
+        plan_obj = ExecutionPlan(plan_id=f"exp_b_{pname}", source="verify_dp_heldout_910b", buckets=bkts)
+        w = EnterpriseReplicaWorker(
+            model=model, cfg=cfg, max_slots=max_b + 4, max_graph_batch=max_b, max_seq_len=1536,
+            use_aclgraph=True, execution_plan=plan_obj,
+        )
+        _populate_real_kv_prefixes(w)
+        if w.use_aclgraph:
+            w.warmup_and_capture_all_buckets(verbose=False)
+        synchronize(ctx)
+
+        live_ms_list = []
+        pred_ms_list = []
         tot_real = 0
         tot_pad = 0
         ovf = 0
-        for b_real in trace:
+        for step_idx, b_real in enumerate(trace):
             b_bkt = select_bucket(b_real, bkts)
             if b_bkt is None:
                 b_run = b_real
+                use_graph = False
                 ovf += 1
             else:
                 b_run = b_bkt
-            step_ms_list.append(meas_table_ms[b_run])
+                use_graph = True
+            cur_pos = prefix_len + (step_idx % 128)
+            tok_list = [100 + i for i in range(b_run)]
+            pos_list = [cur_pos if i < b_real else w.scratch_pos for i in range(b_run)]
+            synchronize(ctx)
+            t0 = time.perf_counter()
+            _ = w.execute_decode_batch(b_run, use_graph, tok_list, pos_list)
+            synchronize(ctx)
+            live_ms_list.append((time.perf_counter() - t0) * 1000.0)
+            pred_ms_list.append(meas_table_ms[b_run])
             tot_real += b_real
             tot_pad += b_run - b_real
-        tot_s = sum(step_ms_list) / 1000.0
-        tok_s = tot_real / tot_s
-        s_sorted = sorted(step_ms_list)
+
+        tot_s = sum(live_ms_list) / 1000.0
+        pred_s = sum(pred_ms_list) / 1000.0
+        tok_s = tot_real / max(tot_s, 1e-9)
+        s_sorted = sorted(live_ms_list)
         p50 = s_sorted[int(0.50 * len(s_sorted))]
         p99 = s_sorted[int(0.99 * len(s_sorted))]
         pad_pct = 100.0 * tot_pad / max(1, tot_real + tot_pad)
         ovf_pct = 100.0 * ovf / len(trace)
         print(
-            f"{pname:<20} | {str(bkts):<26} | {tot_s:8.2f} | {tok_s:8.1f} | {p50:7.2f} | {p99:7.2f} | {pad_pct:5.1f}% | {ovf_pct:4.1f}%"
+            f"{pname:<18} | {str(bkts):<26} | {tot_s:7.2f} | {pred_s:7.2f} | {tok_s:7.1f} | {p50:7.2f} | {p99:7.2f} | {pad_pct:4.1f}% | {ovf_pct:4.1f}%"
         )
         replay_summary.append(
             {
                 "policy": pname,
                 "buckets": bkts,
-                "total_s": round(tot_s, 3),
+                "live_total_s": round(tot_s, 3),
+                "pred_total_s": round(pred_s, 3),
                 "tok_per_sec": round(tok_s, 2),
                 "p50_ms": round(p50, 3),
                 "p99_ms": round(p99, 3),
                 "pad_waste_pct": round(pad_pct, 2),
                 "overflow_pct": round(ovf_pct, 2),
+                "dispatch_audit": w.get_dispatch_audit(),
             }
         )
-    print("=" * 110)
+        # Release ACLGraphs before capturing next policy to stay strictly under Ascend 910B Stream ceiling!
+        w._bucket_graphs.clear()
+        del w
+        if hasattr(torch, "npu"):
+            torch.npu.empty_cache()
+    print("=" * 124)
 
     out_path = Path(args.out_dir) / "exp_b_trace_replay.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -387,7 +437,7 @@ def _run_exp_b_trace_replay(args: argparse.Namespace) -> int:
         json.dumps({"meas_table_ms": meas_table_ms, "replay_summary": replay_summary}, indent=2),
         encoding="utf-8",
     )
-    print(f"[Saved Exp B results -> {out_path}]", flush=True)
+    print(f"[Saved Exp B live ACLGraph results -> {out_path}]", flush=True)
     destroy_distributed()
     return 0
 
@@ -400,6 +450,7 @@ def main() -> int:
     p.add_argument("--gen-len", type=int, default=64)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--max-b", type=int, default=32)
+    p.add_argument("--trace-steps", type=int, default=400, help="Live ACLGraph replay steps per policy in Exp B")
     p.add_argument("--out-dir", type=str, default="/tmp/dp_heldout_910b")
     p.add_argument("--exp-a-worker", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--plan-file", type=str, default="", help=argparse.SUPPRESS)

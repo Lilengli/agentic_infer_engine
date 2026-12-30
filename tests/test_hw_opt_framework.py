@@ -785,31 +785,137 @@ class TestKVCacheAndTechniqueRegistry(unittest.TestCase):
             aud_b = eng_b.get_dispatch_audit()
             self.assertEqual(aud_a["plan_id"], "plan_cross_on")
             self.assertEqual(aud_b["plan_id"], "plan_cross_off")
-            self.assertIn("cross_layer_ring_w8a8", aud_a["hit_kernels"])
-            self.assertIn("lm_head_i8_fused_argmax", aud_a["hit_kernels"])
-            self.assertIn("moe_indexed_nk", aud_a["hit_kernels"])
-            self.assertIn("standard_layer_decode", aud_b["hit_kernels"])
-            self.assertIn("lm_head_bf16", aud_b["hit_kernels"])
-            self.assertIn("moe_compact_kn", aud_b["hit_kernels"])
+            # On CPU mock, audit MUST honestly record `cpu_ref_*` (never falsely claim NPU fused kernels!)
+            self.assertIn("cpu_ref_cross_layer_w8a8", aud_a["hit_kernels"])
+            self.assertIn("cpu_ref_lm_head_w8a8", aud_a["hit_kernels"])
+            self.assertIn("cpu_ref_moe_indexed_nk", aud_a["hit_kernels"])
+            self.assertIn("cpu_ref_standard_decode", aud_b["hit_kernels"])
+            self.assertIn("cpu_ref_lm_head_bf16", aud_b["hit_kernels"])
+            self.assertIn("cpu_ref_moe_compact_kn", aud_b["hit_kernels"])
 
-            # 3. Prove EnterpriseReplicaWorker consumes plan.json buckets & moe_dispatch_policy and logs actual_buckets
-            p_worker = ExecutionPlan(
-                plan_id="worker_custom_bkts",
-                buckets=[1, 3, 6],
-                moe_dispatch_policy="indexed",
-                moe_crossover_t=6,
-            ).save(Path(tmp) / "p_worker.json")
+            # 3. Prove per-bucket override on two plans with IDENTICAL buckets & thresholds changes ONLY target bucket!
+            p_w1 = ExecutionPlan(
+                plan_id="worker_bkt_indexed",
+                buckets=[1, 4, 8],
+                moe_dispatch_policy="auto",
+                moe_crossover_t=8,
+                bucket_variants={"4": "indexed", "8": "indexed"},
+            ).save(Path(tmp) / "p_w1.json")
+            p_w2 = ExecutionPlan(
+                plan_id="worker_bkt_compact",
+                buckets=[1, 4, 8],
+                moe_dispatch_policy="auto",
+                moe_crossover_t=8,
+                bucket_variants={"4": "indexed", "8": "compact"},
+            ).save(Path(tmp) / "p_w2.json")
             tiny_model = Qwen3MoEModel(tiny_cfg, ctx, max_seq_len=64, dtype=torch.bfloat16, quant="w8a8")
-            worker = EnterpriseReplicaWorker(
-                tiny_model, tiny_cfg, max_slots=8, max_graph_batch=6, max_seq_len=64,
-                use_aclgraph=False, plan_json=str(p_worker),
+            w1 = EnterpriseReplicaWorker(
+                tiny_model, tiny_cfg, max_slots=8, max_graph_batch=8, max_seq_len=64,
+                use_aclgraph=False, plan_json=str(p_w1),
             )
-            self.assertEqual(worker.buckets, [1, 3, 6])
-            self.assertEqual(worker.moe_dispatch_policy, "indexed")
-            w_aud = worker.get_dispatch_audit()
-            self.assertEqual(w_aud["plan_id"], "worker_custom_bkts")
-            self.assertEqual(w_aud["resolved"]["buckets"], [1, 3, 6])
-            self.assertEqual(w_aud["resolved"]["moe_dispatch_policy"], "indexed")
+            w2 = EnterpriseReplicaWorker(
+                tiny_model, tiny_cfg, max_slots=8, max_graph_batch=8, max_seq_len=64,
+                use_aclgraph=False, plan_json=str(p_w2),
+            )
+            # Execute B=4 and B=8 decode steps on both workers and confirm ONLY B=8 dispatch changed!
+            w1.execute_decode_batch(4, False, [1, 2, 3, 4], [1, 1, 1, 1])
+            w1.execute_decode_batch(8, False, [1] * 8, [1] * 8)
+            w2.execute_decode_batch(4, False, [1, 2, 3, 4], [1, 1, 1, 1])
+            w2.execute_decode_batch(8, False, [1] * 8, [1] * 8)
+            h1 = w1.get_dispatch_audit()["hit_kernels"]
+            h2 = w2.get_dispatch_audit()["hit_kernels"]
+            self.assertIn("B4:moe_cpu_ref_w8a8[indexed]", h1)
+            self.assertIn("B4:moe_cpu_ref_w8a8[indexed]", h2)
+            self.assertIn("B8:moe_cpu_ref_w8a8[indexed]", h1)
+            self.assertIn("B8:moe_cpu_ref_w8a8[compact]", h2)
+
+    def test_p0_gate_strictness_constraints_capacity_and_pmu_scope_reconciliation(self):
+        """Regression tests for all 4 P0 framework audit counterexamples (live G0, lossless, capacity, empty G6, PMU scope)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. --live-npu without live NPU MUST fail G0 (never silently pass on preset!)
+            d_live = Path(tmp) / "live_fail"
+            run_l0_probe(d_live, model_preset="qwen3-30b-a3b", topo_preset="910b2c_4card_2x2", live_npu=True)
+            g0_live = validate_gate(d_live, "G0")
+            self.assertFalse(g0_live.passed)
+            self.assertTrue(any(c.name == "live_npu_probe_verified" and not c.passed for c in g0_live.checks))
+
+            # 2. --lossless-only auto-selects BF16 when precision omitted, and raises ValueError if explicit w8a8!
+            d_ll = Path(tmp) / "lossless"
+            run_l0_probe(d_ll, model_preset="qwen3-30b-a3b", topo_preset="910b2c_4card_2x2")
+            with self.assertRaises(ValueError):
+                run_s1_s2_planning(d_ll, precision_name="w8a8", lossless_only=True, precision_explicit=True)
+            _, p2_ll = run_s1_s2_planning(d_ll, precision_name="w8a8", lossless_only=True, precision_explicit=False)
+            self.assertEqual(p2_ll["precision"]["name"], "bf16")
+
+            # 3. Target capacity overflow (B=16 @ 32768 on TP=1 W8A8 -> max_B=7 < 16) MUST fail G1!
+            d_cap = Path(tmp) / "cap_fail"
+            run_l0_probe(d_cap, model_preset="qwen3-30b-a3b", topo_preset="910b2c_4card_2x2", target_max_seq_len=32768)
+            run_s1_s2_planning(
+                d_cap, precision_name="w8a8", batch_local=16, seq_len=16384, max_seq_len=32768, force_tp=1, force_dp=4
+            )
+            g1_cap = validate_gate(d_cap, "G1")
+            self.assertFalse(g1_cap.passed)
+            self.assertTrue(any(c.name == "target_batch_fits_kv_capacity" and not c.passed for c in g1_cap.checks))
+
+            # 4. Empty 06 report MUST fail BOTH G5 and G6; throughput_met=False MUST fail G5 & G6;
+            #    strict_live=True MUST fail offline G1/G4 with PENDING_LIVE_RUN!
+            d_ok = Path(tmp) / "strict_and_pmu"
+            run_l0_probe(d_ok, model_preset="qwen3-30b-a3b", topo_preset="910b2c_1card")
+            run_s1_s2_planning(d_ok, precision_name="w8a8", batch_local=1, seq_len=1135, max_seq_len=2048, force_tp=1, force_dp=1)
+            run_l3_search(d_ok)
+            run_l4_planning(d_ok, scenario="low_batch", max_batch=4)
+
+            self.assertFalse(validate_gate(d_ok, "G1", strict_live=True).passed)
+            self.assertFalse(validate_gate(d_ok, "G4", strict_live=True).passed)
+
+            save_json(d_ok / "06_e2e_audit_report.json", {})
+            self.assertFalse(validate_gate(d_ok, "G5").passed)
+            self.assertFalse(validate_gate(d_ok, "G6").passed)
+
+            # throughput_met=False -> G5 & G6 MUST FAIL
+            save_json(
+                d_ok / "06_e2e_audit_report.json",
+                {
+                    "fairness_audit": {"both_engines_real_weights": True, "same_workload_and_protocol": True},
+                    "multi_card_metrics": {"replica_load_imbalance_pct": 2.0, "zero_cross_dp_lockstep": True},
+                    "sla_check": {"ttft_met": True, "tpot_met": True, "throughput_met": False},
+                    "telemetry": {
+                        "comm_and_replica_idle_pct": 1.0,
+                        "host_bubble_pct": 2.0,
+                        "pad_waste_pct": 2.0,
+                        "straggler_tail_pct": 1.0,
+                        "dram_scope": "full_step",
+                        "msprof_actual_dram_gb_per_step": 3.503,
+                        "effective_hbm_bw_util_pct": 85.0,
+                    },
+                },
+            )
+            self.assertFalse(validate_gate(d_ok, "G5").passed)
+            self.assertFalse(validate_gate(d_ok, "G6").passed)
+
+            # 5. Exact scope-matched PMU reconciliation: full_step 3.503 GB vs 48L (2.880) + LMHead (0.623) = 1.00x (NO false S3 rollback!)
+            save_json(
+                d_ok / "06_e2e_audit_report.json",
+                {
+                    "fairness_audit": {"both_engines_real_weights": True, "same_workload_and_protocol": True},
+                    "multi_card_metrics": {"replica_load_imbalance_pct": 2.0, "zero_cross_dp_lockstep": True},
+                    "sla_check": {"ttft_met": True, "tpot_met": True, "throughput_met": True},
+                    "telemetry": {
+                        "comm_and_replica_idle_pct": 1.0,
+                        "host_bubble_pct": 2.0,
+                        "pad_waste_pct": 2.0,
+                        "straggler_tail_pct": 1.0,
+                        "dram_scope": "full_step",
+                        "msprof_actual_dram_gb_per_step": 3.503,
+                        "effective_hbm_bw_util_pct": 85.0,
+                    },
+                },
+            )
+            diag_full = diagnose_bottleneck(d_ok)
+            self.assertTrue(diag_full.converged, f"False rollback on full_step PMU: {diag_full}")
+            self.assertAlmostEqual(diag_full.evidence["dram_actual_over_ref"], 1.000, places=2)
+            self.assertTrue(validate_gate(d_ok, "G5").passed)
+            self.assertTrue(validate_gate(d_ok, "G6").passed)
 
 
 if __name__ == "__main__":

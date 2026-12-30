@@ -587,19 +587,25 @@ def _forward_moe_regime2(
     grouped_min_t: int = 5,
     grouped_max_t: int = 64,
     dispatch_policy: str = "auto",
+    bucket_variants: Optional[Dict[str, str]] = None,
     audit_log: Optional[DispatchAuditLog] = None,
 ) -> torch.Tensor:
-    """3-Tier Roofline-Specialized MoE Dispatcher (supports both W8A8 & Lossless BF16 across TP=1/2/4):
-
-      1. Regime I  (T <  grouped_min_t, e.g. B=1..4): Custom IndexedCubeGemv[Int8] (zero grouping overhead)
-      2. Regime II (grouped_min_t <= T <= grouped_max_t, e.g. B=5..64): Custom CompactGroupedCubeGemm[Int8|Bf16]
-         (strips empty experts + packs colliding tokens M<=16 into 1 Cube pass + zero-atomic gather!)
-      3. Prefill   (T >  grouped_max_t, e.g. 512..8192): CANN Token-Grouped npu_grouped_matmul
-    """
+    """3-Tier Roofline-Specialized MoE Dispatcher (supports per-bucket plan overrides in W8A8 & BF16!)."""
     orig_shape = x.shape
     x_2d = x.reshape(-1, moe.hidden_size)
     num_tokens = x_2d.shape[0]
     topk_weights, topk_indices = _route_regime2(moe, x_2d)
+
+    # Resolve per-bucket override (if present in ExecutionPlan.bucket_variants) before global policy
+    eff_policy = dispatch_policy
+    if bucket_variants and str(num_tokens) in bucket_variants:
+        ov = bucket_variants[str(num_tokens)].lower()
+        if "compact" in ov:
+            eff_policy = "compact"
+        elif "indexed" in ov:
+            eff_policy = "indexed"
+        elif "cann" in ov:
+            eff_policy = "cann"
 
     if moe.is_w8a8:
         if x_2d.device.type == "npu":
@@ -614,44 +620,44 @@ def _forward_moe_regime2(
                 and get_kernel("fused_dequant_swiglu_dyn_quant") is not None
                 and get_kernel("fused_dequant_weighted_sum") is not None
             )
-            want_compact = (dispatch_policy == "compact") or (
-                dispatch_policy == "auto" and grouped_min_t <= num_tokens <= grouped_max_t
+            want_compact = (eff_policy == "compact") or (
+                eff_policy == "auto" and grouped_min_t <= num_tokens <= grouped_max_t
             )
-            want_indexed = (dispatch_policy == "indexed") or (
-                dispatch_policy == "auto" and num_tokens <= crossover_t
+            want_indexed = (eff_policy == "indexed") or (
+                eff_policy == "auto" and num_tokens <= crossover_t
             )
-            if dispatch_policy == "cann":
+            if eff_policy == "cann":
                 if _HAS_FUSED_MOE_PERMUTE and x_2d.dtype == torch.bfloat16:
                     if audit_log is not None:
-                        audit_log.record_kernel("moe_cann_fused_w8a8")
+                        audit_log.record_kernel(f"B{num_tokens}:moe_cann_fused_w8a8")
                     out = _forward_prefill_fused_gmm_w8a8(moe, x_2d, topk_weights, topk_indices)
                 else:
                     if audit_log is not None:
-                        audit_log.record_kernel("moe_cann_gmm_w8a8")
+                        audit_log.record_kernel(f"B{num_tokens}:moe_cann_gmm_w8a8")
                     out = moe._forward_cube_gmm_w8a8(x_2d, topk_weights, topk_indices)
             elif want_compact and has_grouped:
                 if audit_log is not None:
-                    audit_log.record_kernel("moe_compact_w8a8")
+                    audit_log.record_kernel(f"B{num_tokens}:moe_compact_w8a8")
                 out = _forward_compact_grouped_moe_w8a8(moe, x_2d, topk_weights, topk_indices)
             elif want_indexed and has_gemv:
                 if want_compact and not has_grouped and audit_log is not None:
-                    audit_log.record_fallback("moe_compact_w8a8->indexed: compact kernels unavailable")
+                    audit_log.record_fallback(f"B{num_tokens}:moe_compact_w8a8->indexed: compact kernels unavailable")
                 if audit_log is not None:
-                    audit_log.record_kernel("moe_indexed_w8a8")
+                    audit_log.record_kernel(f"B{num_tokens}:moe_indexed_w8a8")
                 out = moe._forward_indexed_cube_decode_w8a8(x_2d, topk_weights, topk_indices)
             elif _HAS_FUSED_MOE_PERMUTE and x_2d.dtype == torch.bfloat16:
                 if (want_compact or want_indexed) and audit_log is not None:
-                    audit_log.record_fallback(f"moe_{dispatch_policy}->cann_fused: custom kernels unavailable")
+                    audit_log.record_fallback(f"B{num_tokens}:moe_{eff_policy}->cann_fused: custom kernels unavailable")
                 if audit_log is not None:
-                    audit_log.record_kernel("moe_cann_fused_w8a8")
+                    audit_log.record_kernel(f"B{num_tokens}:moe_cann_fused_w8a8")
                 out = _forward_prefill_fused_gmm_w8a8(moe, x_2d, topk_weights, topk_indices)
             else:
                 if audit_log is not None:
-                    audit_log.record_kernel("moe_cann_gmm_w8a8")
+                    audit_log.record_kernel(f"B{num_tokens}:moe_cann_gmm_w8a8")
                 out = moe._forward_cube_gmm_w8a8(x_2d, topk_weights, topk_indices)
         else:
             if audit_log is not None:
-                audit_log.record_kernel(f"moe_cpu_ref_w8a8[{dispatch_policy}]")
+                audit_log.record_kernel(f"B{num_tokens}:moe_cpu_ref_w8a8[{eff_policy}]")
             out = moe._forward_cpu_ref_w8a8(x_2d, topk_weights, topk_indices)
     else:
         if x_2d.device.type == "npu":
@@ -661,21 +667,53 @@ def _forward_moe_regime2(
                 and get_kernel("compact_grouped_cube_gemm_bf16") is not None
                 and get_kernel("fused_gather_weighted_sum_bf16") is not None
             )
-            if has_grouped_bf16 and grouped_min_t <= num_tokens <= grouped_max_t:
+            has_gemv_bf16 = get_kernel("indexed_cube_gemv") is not None and x_2d.dtype == torch.bfloat16
+            want_compact = (eff_policy == "compact") or (
+                eff_policy == "auto" and grouped_min_t <= num_tokens <= grouped_max_t
+            )
+            want_indexed = (eff_policy == "indexed") or (
+                eff_policy == "auto" and num_tokens <= crossover_t
+            )
+            if eff_policy == "cann":
+                if _HAS_FUSED_MOE_PERMUTE and x_2d.dtype == torch.bfloat16:
+                    if audit_log is not None:
+                        audit_log.record_kernel(f"B{num_tokens}:moe_cann_fused_bf16")
+                    out = _forward_prefill_fused_gmm_bf16(moe, x_2d, topk_weights, topk_indices)
+                elif HAS_TORCH_NPU and hasattr(torch_npu, "npu_grouped_matmul"):
+                    if audit_log is not None:
+                        audit_log.record_kernel(f"B{num_tokens}:moe_cann_gmm_bf16")
+                    out = moe._forward_cube_gmm_bf16(x_2d, topk_weights, topk_indices)
+                else:
+                    if audit_log is not None:
+                        audit_log.record_kernel(f"B{num_tokens}:moe_bmm_bf16")
+                    out = moe._forward_compact_bmm_bf16(x_2d, topk_weights, topk_indices)
+            elif want_compact and has_grouped_bf16:
+                if audit_log is not None:
+                    audit_log.record_kernel(f"B{num_tokens}:moe_compact_bf16")
                 out = _forward_compact_grouped_moe_bf16(moe, x_2d, topk_weights, topk_indices)
-            elif (
-                get_kernel("indexed_cube_gemv") is not None
-                and x_2d.dtype == torch.bfloat16
-                and num_tokens <= crossover_t
-            ):
+            elif want_indexed and has_gemv_bf16:
+                if want_compact and not has_grouped_bf16 and audit_log is not None:
+                    audit_log.record_fallback(f"B{num_tokens}:moe_compact_bf16->indexed: compact kernels unavailable")
+                if audit_log is not None:
+                    audit_log.record_kernel(f"B{num_tokens}:moe_indexed_bf16")
                 out = moe._forward_indexed_cube_decode_bf16(x_2d, topk_weights, topk_indices)
             elif _HAS_FUSED_MOE_PERMUTE and x_2d.dtype == torch.bfloat16:
+                if (want_compact or want_indexed) and audit_log is not None:
+                    audit_log.record_fallback(f"B{num_tokens}:moe_{eff_policy}_bf16->cann_fused: custom kernels unavailable")
+                if audit_log is not None:
+                    audit_log.record_kernel(f"B{num_tokens}:moe_cann_fused_bf16")
                 out = _forward_prefill_fused_gmm_bf16(moe, x_2d, topk_weights, topk_indices)
             elif HAS_TORCH_NPU and hasattr(torch_npu, "npu_grouped_matmul"):
+                if audit_log is not None:
+                    audit_log.record_kernel(f"B{num_tokens}:moe_cann_gmm_bf16")
                 out = moe._forward_cube_gmm_bf16(x_2d, topk_weights, topk_indices)
             else:
+                if audit_log is not None:
+                    audit_log.record_kernel(f"B{num_tokens}:moe_bmm_bf16")
                 out = moe._forward_compact_bmm_bf16(x_2d, topk_weights, topk_indices)
         else:
+            if audit_log is not None:
+                audit_log.record_kernel(f"B{num_tokens}:moe_cpu_ref_bf16[{eff_policy}]")
             out = moe._forward_grouped_prefill_bf16(x_2d, topk_weights, topk_indices)
 
     out = all_reduce_sum(out, moe.ctx)
@@ -755,6 +793,9 @@ class EnterpriseReplicaWorker:
             if (self.execution_plan is not None and self.execution_plan.moe_grouped_max_b is not None)
             else 64
         )
+        self.bucket_variants: Dict[str, str] = (
+            dict(self.execution_plan.bucket_variants) if self.execution_plan is not None else {}
+        )
         self.dispatch_audit = DispatchAuditLog(
             plan_id=self.execution_plan.plan_id if self.execution_plan else "inline_default",
             plan_source=self.execution_plan.source if self.execution_plan else "worker_init",
@@ -765,6 +806,7 @@ class EnterpriseReplicaWorker:
             "moe_dispatch_policy": self.moe_dispatch_policy,
             "moe_grouped_min_t": self.moe_grouped_min_t,
             "moe_grouped_max_t": self.moe_grouped_max_t,
+            "bucket_variants": dict(self.bucket_variants),
         }
         # Optional lockstep pipes from tp_rank=0 to tp_rank=1..tp_size-1 for TP>1 replicas
         self.tp_follower_pipes: List[object] = []
@@ -806,6 +848,7 @@ class EnterpriseReplicaWorker:
             "moe_dispatch_policy": self.moe_dispatch_policy,
             "moe_grouped_min_t": self.moe_grouped_min_t,
             "moe_grouped_max_t": self.moe_grouped_max_t,
+            "bucket_variants": dict(self.bucket_variants),
             "use_aclgraph": self.use_aclgraph,
         }
 
@@ -894,6 +937,9 @@ class EnterpriseReplicaWorker:
         ctx: Optional[DistContext] = None,
         sampling_mode: str = "greedy",
         top_k_cand: int = 64,
+        plan_json: str = "",
+        execution_plan: Optional[ExecutionPlan] = None,
+        moe_dispatch_policy: str = "auto",
     ) -> "EnterpriseReplicaWorker":
         if ctx is None:
             if HAS_TORCH_NPU:
@@ -943,6 +989,9 @@ class EnterpriseReplicaWorker:
             use_aclgraph=use_aclgraph,
             sampling_mode=sampling_mode,
             top_k_cand=top_k_cand,
+            plan_json=plan_json,
+            execution_plan=execution_plan,
+            moe_dispatch_policy=moe_dispatch_policy,
         )
         if worker.use_aclgraph:
             worker.warmup_and_capture_all_buckets(verbose=(verbose and replica_id == 0 and ctx.is_main))
@@ -1016,6 +1065,7 @@ class EnterpriseReplicaWorker:
                 grouped_min_t=self.moe_grouped_min_t,
                 grouped_max_t=self.moe_grouped_max_t,
                 dispatch_policy=self.moe_dispatch_policy,
+                bucket_variants=self.bucket_variants,
                 audit_log=self.dispatch_audit,
             )
 
@@ -1200,6 +1250,7 @@ class EnterpriseReplicaWorker:
                 grouped_min_t=self.moe_grouped_min_t,
                 grouped_max_t=self.moe_grouped_max_t,
                 dispatch_policy=self.moe_dispatch_policy,
+                bucket_variants=self.bucket_variants,
                 audit_log=self.dispatch_audit,
             )
 
@@ -1338,6 +1389,7 @@ class EnterpriseReplicaWorker:
                 grouped_min_t=self.moe_grouped_min_t,
                 grouped_max_t=self.moe_grouped_max_t,
                 dispatch_policy=self.moe_dispatch_policy,
+                bucket_variants=self.bucket_variants,
                 audit_log=self.dispatch_audit,
             )
 

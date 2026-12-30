@@ -676,9 +676,13 @@ def search_periodic_ring_fusion(
             "multi_op_fusions": multi_op_fusions,
         },
         "metrics": {
+            "dram_scope": "transformer_layers_only",
+            "num_layers": num_layers,
             "layer_dram_bytes_unfused": layer_dram_unfused,
             "layer_dram_bytes_fused_ref": layer_dram_fused,
             "layer_dram_saved_bytes": layer_dram_saved,
+            "full_model_layers_dram_bytes_unfused": int(layer_dram_unfused * num_layers),
+            "full_model_layers_dram_bytes_fused_ref": int(layer_dram_fused * num_layers),
             "dram_reduction_pct": round(dram_reduction_pct, 2),
             "activation_dram_reduction_pct": round(act_dram_reduction_pct, 2),
             "full_model_dram_gb_unfused": round(
@@ -686,6 +690,9 @@ def search_periodic_ring_fusion(
             ),
             "full_model_dram_gb_fused_ref": round(
                 (layer_dram_fused * num_layers) / (1024**3), 4
+            ),
+            "full_model_layers_dram_gb_decimal_ref": round(
+                (layer_dram_fused * num_layers) / 1e9, 4
             ),
             "peak_act_bytes_unfused": peak_act_unfused,
             "peak_act_bytes_fused": peak_act_fused,

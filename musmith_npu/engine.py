@@ -212,20 +212,55 @@ class SpecializedEngine:
         return self.dispatch_audit.to_dict()
 
     def record_decode_dispatch(self, bsz: int, kv_window: int, used_graph: bool) -> None:
-        """Record executed decode bucket and active kernel family tags into DispatchAuditLog."""
+        """Record ACTUALLY executed decode backend, bucket, and kernel family tags (never fake NPU kernels on CPU!)."""
+        is_npu = bool(self.ctx.is_npu)
+        if not is_npu:
+            self.dispatch_audit.record_bucket(f"cpu_eager:B{bsz}_W{kv_window}")
+            if self.model.enable_cross_layer_fusion and self.model.is_w8a8 and self.ctx.world_size == 1:
+                self.dispatch_audit.record_kernel("cpu_ref_cross_layer_w8a8")
+            else:
+                self.dispatch_audit.record_kernel("cpu_ref_standard_decode")
+            if bsz >= int(self.dispatch_audit.resolved.get("moe_grouped_min_b", 2)):
+                self.dispatch_audit.record_kernel(f"cpu_ref_moe_compact_{self.model.moe_layout}")
+            else:
+                self.dispatch_audit.record_kernel(f"cpu_ref_moe_indexed_{self.model.moe_layout}")
+            self.dispatch_audit.record_kernel(
+                "cpu_ref_lm_head_w8a8" if self.model.is_lm_head_w8a8 else "cpu_ref_lm_head_bf16"
+            )
+            return
+
         tag = f"aclgraph:B{bsz}_W{kv_window}" if used_graph else f"eager:B{bsz}_W{kv_window}"
         self.dispatch_audit.record_bucket(tag)
-        if self.model.enable_cross_layer_fusion and self.model.is_w8a8 and self.ctx.world_size == 1:
-            self.dispatch_audit.record_kernel("cross_layer_ring_w8a8")
+        has_cross = get_kernel("fused_dequant_gather_add_rms_norm") is not None
+        if self.model.enable_cross_layer_fusion and self.model.is_w8a8 and self.ctx.world_size == 1 and has_cross:
+            self.dispatch_audit.record_kernel("npu_cross_layer_ring_w8a8")
         else:
-            self.dispatch_audit.record_kernel("standard_layer_decode")
-        if bsz >= int(self.dispatch_audit.resolved.get("moe_grouped_min_b", 2)):
-            self.dispatch_audit.record_kernel(f"moe_compact_{self.model.moe_layout}")
+            if self.model.enable_cross_layer_fusion and not has_cross:
+                self.dispatch_audit.record_fallback("cross_layer->standard: missing fused_dequant_gather_add_rms_norm")
+            self.dispatch_audit.record_kernel("npu_standard_layer_decode")
+
+        want_compact = bsz >= int(self.dispatch_audit.resolved.get("moe_grouped_min_b", 2))
+        compact_k = "compact_grouped_cube_gemm_int8_nk" if self.model.moe_layout == "nk" else "compact_grouped_cube_gemm_int8"
+        indexed_k = "indexed_cube_gemv_int8_nk" if self.model.moe_layout == "nk" else "indexed_cube_gemv_int8"
+        if want_compact and get_kernel(compact_k) is not None:
+            self.dispatch_audit.record_kernel(f"npu_{compact_k}")
+        elif get_kernel(indexed_k) is not None:
+            if want_compact:
+                self.dispatch_audit.record_fallback(f"{compact_k}->indexed: kernel unavailable")
+            self.dispatch_audit.record_kernel(f"npu_{indexed_k}")
         else:
-            self.dispatch_audit.record_kernel(f"moe_indexed_{self.model.moe_layout}")
-        self.dispatch_audit.record_kernel(
-            "lm_head_i8_fused_argmax" if self.model.is_lm_head_w8a8 else "lm_head_bf16"
-        )
+            self.dispatch_audit.record_fallback("custom_moe->cann_gmm: custom kernels unavailable")
+            self.dispatch_audit.record_kernel("npu_cann_gmm")
+
+        if (
+            self.model.is_lm_head_w8a8
+            and self.ctx.world_size == 1
+            and get_kernel("dense_cube_gemv_int8") is not None
+            and get_kernel("fused_dequant_argmax") is not None
+        ):
+            self.dispatch_audit.record_kernel("npu_lm_head_i8_fused_argmax")
+        else:
+            self.dispatch_audit.record_kernel("npu_lm_head_bf16")
 
     def _select_kv_window(self, needed_seq: int) -> int:
         for bkt in (512, 1280, 2048, 4096, 8192):

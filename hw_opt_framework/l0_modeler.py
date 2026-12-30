@@ -519,8 +519,11 @@ def run_l0_probe(
     model = load_model_spec(model_preset)
     topo: Optional[TopologyInfo] = None
 
+    live_topo_ok = False
     if live_npu:
         hw, topo = probe_live_npu_hardware(hw)
+        live_topo_ok = topo is not None and topo.source == "npu-smi-live"
+    live_bw_ok = hw.hbm_bw_measured_gbs is not None
     if topo is None:
         if topo_file:
             topo = parse_npu_smi_topo(Path(topo_file).read_text(encoding="utf-8"), source=topo_file)
@@ -540,9 +543,23 @@ def run_l0_probe(
         model, PrecisionSpec(name="w8a8"), hw, tp=1, target_max_seq_len=target_max_seq_len,
     )
 
+    missing_live: List[str] = []
+    if live_npu:
+        if not live_topo_ok:
+            missing_live.append("npu-smi live topology")
+        if not live_bw_ok:
+            missing_live.append("torch_npu live HBM bandwidth")
+
     profile = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "node": "S0",
+        "probe_provenance": {
+            "live_requested": bool(live_npu),
+            "live_topo_ok": live_topo_ok,
+            "live_bw_ok": live_bw_ok,
+            "missing_live_items": missing_live,
+            "source": "live_npu" if (live_topo_ok and live_bw_ok) else topo.source,
+        },
         "hardware": to_dict(hw),
         "topology": to_dict(topo),
         "model": to_dict(model),

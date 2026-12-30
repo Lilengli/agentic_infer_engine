@@ -15,13 +15,15 @@
 | `hw_opt_framework/schemas.py` | 全流程状态总线 | 7 个标准 JSON 工件（`00_hw_profile.json` ～ `06_e2e_audit_report.json`）数据结构与序列化 |
 | `hw_opt_framework/l0_modeler.py` | `S0` (`L0.1–L0.5`) | 零拟合参数 3 段 Tile 流水线模型、2 级内存（`DRAM ↔ SRAM`）、容量边界、`npu-smi info -t topo` 解析与 HCCS 岛提取、$\alpha$-$\beta$ 通信模型、NPU 实测/CPU 离线双模式 |
 | `hw_opt_framework/l1_l5_planner.py` | `S1–S2` (`L5.1 + L1 ↔ L0`) | 拓扑岛并行骨架规划（DP 优先 > 岛内 TP > 按需 EP > 跨岛 PP）、`3+1` 非对称拓扑告警、模块混合精度与厂商 Shape 断崖检查、将 `AllReduce` 与 `Quant/Dequant` 节点写回周期环形计算图 |
-| `hw_opt_framework/l3_fusion_search.py` | `S3` (`L3.1–L3.4`) | 周期环形 DAG（含 `Layer[L].Tail → Layer[L+1].Head` 跨层回绕边）、硬屏障切分、SRAM 容量与凸性剪枝、动态规划精确求最小 DRAM 流量 + 最小流水耗时 + 峰值激活显存下降 |
-| `hw_opt_framework/l4_bucketing.py` | `S4/S6` (`L4.2`) | 变长分布 $P(B, S_q, S_{\text{kv}})$ 下的 Expected Regret 算子变体筛选、受 $G_{\max}$ 与拐点 $B_{\text{cross}}$ 约束的联合 DP 最优静态分桶与变体绑定、投机解码分桶自适应退避 |
-| `hw_opt_framework/kv_cache_planner.py` | `S1b/S6` (`L4.3 + L0.3`) | PagedAttention vs Contiguous 自动判定、昇腾 910B2C `block_size (16/32/64/128)` 帕累托寻优、Prefill Radix Tree 命中率与防抖动（Thrashing Guard）评估及 `L0→L5` 级联再优化 |
-| `hw_opt_framework/technique_registry.py` | `S1b`（全技术规划中枢） | **架构保真铁律**下的 25 项主流系统/复用技术插件注册表（覆盖 6 条 `L0` 物理轴）、`REQUIRES / CONFLICTS / SYNERGIZES` 关系图求解器与全量 `ADOPTED / REJECTED / BLOCKED` 决策矩阵 `01b_technique_matrix.json` |
-| `hw_opt_framework/spec_decode.py` | `S4/S6` (`L4.4 + L0→L5 级联`) | 投机解码开关（`off \| auto \| on`）：基于 `L0.1/L0.2/L0.3` 区分 Dense 与 MoE 活跃专家膨胀计算最优 $K^*$、受益并发上限 $B_{\text{sd\_max}}$，并生成 `L0–L5` 全栈级联再优化方案 |
-| `hw_opt_framework/gate_validator.py` | `G0–G6` & 诊断路由 | 全 7 级 Hard Gate 自动检查器 + `msprof`/Wall-Clock 闭环瓶颈诊断路由器（输出精确回退节点与整改动作） |
-| `hw_opt_framework/cli.py` | 统一命令行 | `python -m hw_opt_framework {probe-l0, plan-s1-s2, search-l3, plan-l4, validate-gate, diagnose, run-demo}` |
+| `hw_opt_framework/l3_fusion_search.py` | `S3` (`L3.1–L3.4`) | 多分支张量超边周期环形 DAG（含无屏障循环切点）、弱连通/2 层凸性/多 GEMM/`n_split`/SRAM 剪枝、Order-Ideal 延迟优先字典序精确 DP、整数字节与范围标记输出 |
+| `hw_opt_framework/l4_bucketing.py` | `S4/S6` (`L4.2`) | 变长分布 Expected Regret 算子变体筛选、用户硬锚点优先 & 支持非单调 $k \le G_{\max}$ 的联合 DP 最优静态分桶与变体绑定、投机解码分桶自适应退避 |
+| `hw_opt_framework/kv_cache_planner.py` | `S1b/S6` (`L4.3 + L0.3`) | PagedAttention vs Contiguous 自动判定、昇腾 910B2C `block_size (16/32/64/128)` 启发式效率打分、前缀复用命中率与防抖动（Thrashing Guard）评估 |
+| `hw_opt_framework/technique_registry.py` | `S1b`（全技术规划中枢） | **架构保真铁律**下的 25 项主流系统/复用技术插件注册表（覆盖 6 条 `L0` 物理轴）、`REQUIRES / CONFLICTS / SYNERGIZES` 关系图求解器与决策矩阵 `01b_technique_matrix.json`（注意：矩阵的 `ADOPTED` 表示规划推荐，实际是否启用以执行端 `DispatchAuditLog` 为准） |
+| `hw_opt_framework/spec_decode.py` | `S4/S6` (`L4.4 + L0→L5 级联`) | 投机解码开关（`off \| auto \| on`）：基于 `L0.1/L0.2/L0.3` 区分 Dense 与 MoE 活跃专家膨胀计算最优 $K^*$、受益并发上限 $B_{\text{sd\_max}}$，与 `G4` 统一 `1.10×` 准入门槛 |
+| `hw_opt_framework/gate_validator.py` | `G0–G6` & 诊断路由 | 全 7 级 Hard Gate 自动检查器（区分离线规划与 `--strict-live` 发布验收，拦截空报告/预设回退/无损冲突/容量不足）+ 同范围整数字节 PMU 瓶颈诊断路由器 |
+| `musmith_npu/plan_dispatch.py` | `S6 → 运行时`（最小闭环） | 将 `02/03/05` 或独立 `plan.json` 编译为 `ExecutionPlan`，直接驱动 `SpecializedEngine` 与 `EnterpriseReplicaWorker`（含逐桶 `bucket_variants` 分派）并产出 `DispatchAuditLog` |
+| `scripts/profile_hbm_traffic_r0_r5.py` / `verify_scenario1_r0_r5_quality.py` / `verify_dp_heldout_910b.py` | `S5/S7`（实机测试与优化） | 910B2C 硬件 PMU 主存流量对账（`MemoryAccess`）、真实权重 `R0–R5` 全词表 KL/近似平局质量审计、保留形状 DP 排序验证与真实 `ACLGraph` 独立轨迹回放 |
+| `hw_opt_framework/cli.py` | 统一命令行 | `python -m hw_opt_framework {probe-l0, plan-s1-s2, plan-techniques, search-l3, plan-l4, validate-gate [--strict-live], diagnose, run-demo}` |
 
 ---
 
@@ -90,10 +92,21 @@ python -m hw_opt_framework probe-l0 \
   --live-npu
 ```
 
-### 逐级 Gate 校验与闭环诊断
+### 逐级 Gate 校验、严格实机验收与闭环诊断
 ```bash
+# 离线规划验收（G0/G1/G2/G4 规划态校验；G3/G5/G6 需实机产物）
 python -m hw_opt_framework validate-gate --run-dir /tmp/hw_opt_demo_w8a8 --gate G0
 python -m hw_opt_framework validate-gate --run-dir /tmp/hw_opt_demo_w8a8 --gate G1
 python -m hw_opt_framework validate-gate --run-dir /tmp/hw_opt_demo_w8a8 --gate G2
-python -m hw_opt_framework diagnose --run-dir /tmp/hw_opt_demo_w8a8
+
+# 严格实机发布验收（--strict-live 要求真实 NPU 探测、G3 核压测、真实权重精度与非空 06 报告）
+python -m hw_opt_framework validate-gate --run-dir hw_opt_runs/live_910b2c --gate G0 --strict-live
+python -m hw_opt_framework validate-gate --run-dir hw_opt_runs/live_910b2c --gate G4 --strict-live
+python -m hw_opt_framework validate-gate --run-dir hw_opt_runs/live_910b2c --gate G6 --strict-live
+python -m hw_opt_framework diagnose --run-dir hw_opt_runs/live_910b2c
+
+# 910B2C 实机验证三件套（PMU 主存流量对账 / R0-R5 真实权重质量审计 / 保留形状与真实 ACLGraph 轨迹回放）
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -u scripts/profile_hbm_traffic_r0_r5.py
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -u scripts/verify_scenario1_r0_r5_quality.py --load-ref /tmp/s1_bf16_ref.pt
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -u scripts/verify_dp_heldout_910b.py --exp both
 ```
