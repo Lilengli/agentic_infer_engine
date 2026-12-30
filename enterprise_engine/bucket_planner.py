@@ -21,10 +21,19 @@ def solve_optimal_buckets(
 
     Minimizes expected wasted (padded) batch slots:
         sum_{b} weight[b] * (bucket(b) - b)
-    subject to at most `max_buckets` static ACLGraphs (matching Ascend 910B Stream budget).
+    subject to at most `max_buckets` static ACLGraphs (matching Ascend 910B Stream budget),
+    enforcing all `always_include` anchors INSIDE the DP (preserving global optimality!).
     """
-    if max_buckets <= 1 or max_batch <= 1:
-        return [max(1, max_batch)]
+    max_batch = max(1, int(max_batch))
+    eff_k = min(max(1, int(max_buckets)), max_batch)
+    if eff_k <= 1 or max_batch <= 1:
+        return [max_batch]
+
+    forced = sorted({int(b) for b in always_include if 1 <= int(b) <= max_batch} | {max_batch})
+    if len(forced) > eff_k:
+        raise ValueError(
+            f"Mandatory anchors {forced} (count={len(forced)}) exceed bucket budget eff_k={eff_k}."
+        )
 
     # Normalize weights over 1..max_batch
     w = [0.0] * (max_batch + 1)
@@ -38,29 +47,36 @@ def solve_optimal_buckets(
         total_w = float(max_batch)
     w = [x / total_w for x in w]
 
-    # Precompute interval padding cost cost(l, r) = sum_{b=l..r} w[b] * (r - b)
-    cost = [[0.0] * (max_batch + 1) for _ in range(max_batch + 1)]
+    # Precompute interval padding cost cost(l, r) = sum_{b=l..r} w[b] * (r - b).
+    # Forbid any interval strictly skipping over a mandatory anchor (l <= req < r) so every
+    # anchor is guaranteed to appear as a bucket endpoint WITHOUT post-hoc overwriting!
+    INF = 1e18
+    cost = [[INF] * (max_batch + 1) for _ in range(max_batch + 1)]
     for l in range(1, max_batch + 1):
         for r in range(l, max_batch + 1):
+            if any(l <= req < r for req in forced):
+                continue
             c = 0.0
             for b in range(l, r + 1):
                 c += w[b] * (r - b)
             cost[l][r] = c
 
     # DP[k][r] = min padding cost using k buckets covering 1..r with last bucket == r
-    INF = 1e18
-    dp = [[INF] * (max_batch + 1) for _ in range(max_buckets + 1)]
-    parent = [[-1] * (max_batch + 1) for _ in range(max_buckets + 1)]
+    dp = [[INF] * (max_batch + 1) for _ in range(eff_k + 1)]
+    parent = [[-1] * (max_batch + 1) for _ in range(eff_k + 1)]
 
     for r in range(1, max_batch + 1):
-        dp[1][r] = cost[1][r]
-        parent[1][r] = 0
+        if cost[1][r] < INF:
+            dp[1][r] = cost[1][r]
+            parent[1][r] = 0
 
-    for k in range(2, max_buckets + 1):
+    for k in range(2, eff_k + 1):
         for r in range(k, max_batch + 1):
             best_val = INF
             best_p = -1
             for p in range(k - 1, r):
+                if dp[k - 1][p] >= INF or cost[p + 1][r] >= INF:
+                    continue
                 val = dp[k - 1][p] + cost[p + 1][r]
                 if val < best_val:
                     best_val = val
@@ -68,20 +84,24 @@ def solve_optimal_buckets(
             dp[k][r] = best_val
             parent[k][r] = best_p
 
+    # Pick optimal feasible k <= eff_k (preferring exact eff_k on non-strict ties for finer coverage,
+    # or strictly smaller cost if non-monotonic; since padding cost is monotone non-increasing in k,
+    # picking min over feasible k with exact-tie preference for smaller k avoids redundant buckets
+    # when zero-cost already reached, while never returning unreachable -1 states!)
+    best_k = min(range(len(forced), eff_k + 1), key=lambda k: (round(dp[k][max_batch], 12), -k))
+    if dp[best_k][max_batch] >= INF:
+        raise RuntimeError(
+            f"No feasible bucket schedule covering forced anchors {forced} with eff_k={eff_k}."
+        )
+
     # Reconstruct optimal buckets ending at max_batch
     buckets: List[int] = []
     cur = max_batch
-    for k in range(max_buckets, 0, -1):
+    for k in range(best_k, 0, -1):
+        assert 1 <= cur <= max_batch, f"Invalid DP backtrack state cur={cur} at k={k}"
         buckets.append(cur)
         cur = parent[k][cur]
     buckets.reverse()
-
-    # Ensure mandatory anchors (like 1) are present without exceeding max_buckets
-    for req_b in always_include:
-        if 1 <= req_b <= max_batch and req_b not in buckets:
-            buckets[0] = req_b
-            buckets = sorted(set(buckets))
-
     return buckets
 
 
@@ -91,38 +111,18 @@ def solve_anchored_optimal_buckets(
     max_batch: int = 32,
     anchors: Sequence[int] = (1, 4, 8),
 ) -> List[int]:
-    """3-Tier Full-Range Anchored DP Bucket Planner (honors Ascend 910B <= 7 ACLGraph Stream limit).
+    """Full-Range Anchored DP Bucket Planner (honors Ascend 910B <= 7 ACLGraph Stream limit).
 
-    Places mandatory low-concurrency anchors (e.g. 1, 4, 8 -> exact 0% pad for conc=4/16/32 on DP=4)
-    and solves exact Dynamic Programming for the remaining buckets covering `(max_anchor + 1) .. max_batch`
-    ending at `max_batch` (eliminating both low-load OOD waste AND the 64->65 cliff!).
+    Guarantees all valid anchors (e.g. 1, 4, 8) and `max_batch` appear in the schedule while
+    allowing free buckets to be placed ANYWHERE (including between anchors!) to globally minimize
+    expected padding waste!
     """
-    valid_anchors = sorted(set(int(a) for a in anchors if 1 <= int(a) < max_batch))
-    if not valid_anchors:
-        return solve_optimal_buckets(batch_weights, max_buckets=max_buckets, max_batch=max_batch)
-
-    rem_buckets = max_buckets - len(valid_anchors)
-    if rem_buckets <= 1:
-        return valid_anchors[: max_buckets - 1] + [max_batch]
-
-    start_b = valid_anchors[-1] + 1
-    span = max_batch - start_b + 1
-    if span <= rem_buckets:
-        return valid_anchors + list(range(start_b, max_batch + 1))
-
-    # Build shifted weight dict over 1..span corresponding to start_b..max_batch
-    sub_weights: Dict[int, float] = {}
-    for b in range(start_b, max_batch + 1):
-        sub_weights[b - start_b + 1] = float(batch_weights.get(b, 0.0))
-
-    sub_buckets = solve_optimal_buckets(
-        sub_weights,
-        max_buckets=rem_buckets,
-        max_batch=span,
-        always_include=(),
+    return solve_optimal_buckets(
+        batch_weights,
+        max_buckets=max_buckets,
+        max_batch=max_batch,
+        always_include=anchors,
     )
-    upper = [sb + start_b - 1 for sb in sub_buckets]
-    return valid_anchors + upper
 
 
 def make_enterprise_concurrency_profile(
@@ -132,19 +132,27 @@ def make_enterprise_concurrency_profile(
 ) -> Dict[int, float]:
     """Build a realistic enterprise concurrency distribution for a DP replica.
 
-    Mixes:
+    Exact normalized mixture:
       - 65% main operating band centered around `target_mean_local_b` (e.g. conc=48..80 -> local B=12..20)
       - 25% medium-load band centered around `target_mean_local_b / 2` (conc=16..36 -> local B=4..9)
       - 10% uniform floor across 1..max_local_b for ramp-up / burst tails up to max_local_b.
     """
-    dist: Dict[int, float] = {}
     mid_b = max(4.0, target_mean_local_b * 0.5)
     mid_std = max(2.5, std * 0.6)
-    for b in range(1, max_local_b + 1):
-        g_main = math.exp(-0.5 * ((b - target_mean_local_b) / max(std, 1.0)) ** 2)
-        g_mid = math.exp(-0.5 * ((b - mid_b) / mid_std) ** 2)
-        dist[b] = 0.65 * g_main + 0.25 * g_mid + 0.10 / max_local_b
-    return dist
+    raw_main = {
+        b: math.exp(-0.5 * ((b - target_mean_local_b) / max(std, 1.0)) ** 2)
+        for b in range(1, max_local_b + 1)
+    }
+    raw_mid = {
+        b: math.exp(-0.5 * ((b - mid_b) / mid_std) ** 2)
+        for b in range(1, max_local_b + 1)
+    }
+    sum_main = sum(raw_main.values()) or 1.0
+    sum_mid = sum(raw_mid.values()) or 1.0
+    return {
+        b: 0.65 * (raw_main[b] / sum_main) + 0.25 * (raw_mid[b] / sum_mid) + 0.10 / max_local_b
+        for b in range(1, max_local_b + 1)
+    }
 
 
 def make_rl_decay_concurrency_profile(

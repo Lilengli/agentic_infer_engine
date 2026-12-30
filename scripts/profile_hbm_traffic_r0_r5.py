@@ -573,10 +573,12 @@ def _run_stage_worker(args: argparse.Namespace) -> int:
         except Exception as e:
             best_pmu = {"error": f"{type(e).__name__}: {e}", "metric_used": metric_name}
 
-    # Exact mean KV length across the ACTUAL profiler `active` steps (NOT the earlier clean window!)
+    # Exact effective KV length across the ACTUAL profiler `active` steps:
+    # `cur_pos` is 0-indexed, so after scattering the current token there are `cur_pos + 1` valid KV entries!
     active_base = prompt_len + 5 + clean_steps + wait_steps + warmup_steps
     active_positions = [min(active_base + i, kv_window - 1) for i in range(active_steps)]
-    active_mean_seq_kv = int(round(sum(active_positions) / len(active_positions)))
+    active_eff_lens = [p + 1 for p in active_positions]
+    active_mean_seq_kv = int(round(sum(active_eff_lens) / len(active_eff_lens)))
     theory = compute_l02_theory_gb(stage, batch_size=bsz, seq_kv=active_mean_seq_kv)
     theory_window = compute_l02_theory_gb(stage, batch_size=bsz, seq_kv=kv_window)
 
@@ -586,6 +588,7 @@ def _run_stage_worker(args: argparse.Namespace) -> int:
     eff_bw_meas = round(meas_tot / (clean_tpot_ms / 1e3), 1) if meas_tot > 0 else 0.0
 
     record = {
+        "schema_v": 2,
         "stage_id": stage["id"],
         "label": stage["label"],
         "batch_size": bsz,
@@ -665,7 +668,8 @@ def main() -> int:
             try:
                 cached = json.loads(existing_json.read_text(encoding="utf-8"))
                 if (
-                    cached.get("batch_size") == args.batch_size
+                    cached.get("schema_v") == 2
+                    and cached.get("batch_size") == args.batch_size
                     and cached.get("prompt_len") == args.prompt_len
                     and float(cached.get("measured_total_gb_per_step", 0.0)) > 0.0
                 ):

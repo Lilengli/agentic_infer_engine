@@ -152,8 +152,8 @@ def _collect_teacher_forced_logits(
                 return_logits=True,
                 kv_window=kv_window,
             )
-            # Also check greedy fastpath (#17+#24 in R5) on the EXACT SAME state (no KV write side-effect check)
-            if s == decode_steps - 1 and engine.model.is_lm_head_w8a8:
+            # Check greedy fastpath (#17+#24 in R5) on EVERY decode step (same pos_index overwrite is idempotent!)
+            if engine.model.is_lm_head_w8a8:
                 tok_g = engine.model.forward_decode(
                     slot.token_ids,
                     engine.kv_cache,
@@ -227,6 +227,18 @@ def _run_worker(args: argparse.Namespace) -> int:
     ref_traces: List[List[int]] = ref_blob["traces"]
     prompt_ids_list = ref_blob["prompt_ids_list"]
 
+    # Strict shape & step-count alignment check before teacher-forced comparison (fail fast on mismatch!)
+    expected_per_prompt = 1 + args.decode_steps
+    if len(ref_traces) != len(prompt_ids_list) or any(len(tr) != expected_per_prompt for tr in ref_traces):
+        raise ValueError(
+            f"Reference traces in {args.load_ref} do not match decode_steps={args.decode_steps}: "
+            f"num_prompts={len(prompt_ids_list)}, trace_lens={[len(tr) for tr in ref_traces]}"
+        )
+    if len(ref_logits) != len(prompt_ids_list) * expected_per_prompt:
+        raise ValueError(
+            f"Reference logits count {len(ref_logits)} != expected {len(prompt_ids_list) * expected_per_prompt}!"
+        )
+
     eng_cfg = EngineConfig(
         model_dir=args.model_dir,
         max_batch_size=1,
@@ -241,8 +253,11 @@ def _run_worker(args: argparse.Namespace) -> int:
     )
     engine = SpecializedEngine(eng_cfg, ctx, verbose=False)
     cand = _collect_teacher_forced_logits(engine, prompt_ids_list, args.decode_steps, ref_token_traces=ref_traces)
+    assert len(cand["logits"]) == len(ref_logits), (
+        f"Collected logits {len(cand['logits'])} != reference {len(ref_logits)}"
+    )
 
-    stats = [_logit_stats(r, c, tie_margin=args.tie_margin) for r, c in zip(ref_logits, cand["logits"])]
+    stats = [_logit_stats(r, c, tie_margin=args.tie_margin) for r, c in zip(ref_logits, cand["logits"], strict=True)]
     n = len(stats)
     n_ties = sum(int(s["is_close_tie"] > 0.5) for s in stats)
     n_tie_flips = sum(int(s["close_tie_flip"] > 0.5) for s in stats)

@@ -234,43 +234,49 @@ def _check_and_cost_subgraph(
     ub_cap = int(hw.sram_usable_fraction * hw.ub_bytes)
 
     # Physical GEMM, Parallel Split (M-split vs N-split), & Disaggregated AIC/AIV rules
+    # Applied UNIFORMLY to both 1-GEMM and multi-GEMM candidate subgraphs!
     gemm_positions = [idx for idx, op in enumerate(ops) if op.is_gemm]
+    has_aic = any(op.unit in ("AIC", "CV_MIX") for op in ops)
+    has_aiv = any(op.unit in ("AIV", "CV_MIX") for op in ops)
+
     if len(gemm_positions) >= 2:
         # Persistent multi-GEMM mega-kernel allowed ONLY if combined weights fit in L1
         total_w = sum(op.weight_bytes for op in ops)
         if total_w > l1_cap:
             return None
 
-    if len(gemm_positions) == 1:
-        gpos = gemm_positions[0]
-        g_op = ops[gpos]
-        g_u = u_ids[gpos]
-        if not allow_cv_mix_epilogue:
-            return None
+    if has_aic and has_aiv and not allow_cv_mix_epilogue:
+        return None
 
-        # Partition other nodes in S relative to the GEMM node on the true DAG
-        gemm_descendants = _reachable_within_subset(g_u, sub_set, nodes) - {g_u}
-        non_descendants = sub_set - gemm_descendants - {g_u}
+    if gemm_positions:
+        all_gemm_u = {u_ids[gpos] for gpos in gemm_positions}
+        union_gemm_descendants: Set[int] = set()
+        for gpos in gemm_positions:
+            g_op = ops[gpos]
+            g_u = u_ids[gpos]
+            g_desc = _reachable_within_subset(g_u, sub_set, nodes) - {g_u}
+            union_gemm_descendants |= g_desc
+            for idx, op in enumerate(ops):
+                if u_ids[idx] not in g_desc:
+                    continue
+                # Cross-expert token reduction cannot fuse into multi-core GEMM
+                if op.blocks_upstream_gemm_fuse or op.reduction_kind == "cross_expert_reduce":
+                    return None
+                # CRITICAL 910B2C RULE: An N-split GEMM partitions output columns across 24 AIC cores;
+                # no core owns a full row [1, N], so a full-row reduction (RMSNorm / Per-Token amax DynQuant)
+                # cannot execute as a tile-pipelined epilogue without a global GM barrier!
+                if g_op.parallel_split == "n_split" and op.reduction_kind == "full_row_reduce":
+                    return None
+
+        # Non-GEMM nodes that are not descendants of ANY GEMM in S are AIV prologues or sibling branches
+        non_descendants = sub_set - union_gemm_descendants - all_gemm_u
         if non_descendants:
-            # Prologue AIV or sibling branch bundled with GEMM: requires M-split + explicit prologue allowance
-            if not allow_aiv_prologue_into_gemm or g_op.parallel_split == "n_split":
-                return None
-
-        for idx, op in enumerate(ops):
-            if u_ids[idx] not in gemm_descendants:
-                continue
-            # Cross-expert token reduction cannot fuse into multi-core GEMM
-            if op.blocks_upstream_gemm_fuse or op.reduction_kind == "cross_expert_reduce":
-                return None
-            # CRITICAL 910B2C RULE: An N-split GEMM partitions output columns across 24 AIC cores;
-            # no core owns a full row [1, N], so a full-row reduction (RMSNorm / Per-Token amax DynQuant)
-            # cannot execute as a tile-pipelined epilogue without a global GM barrier!
-            if g_op.parallel_split == "n_split" and op.reduction_kind == "full_row_reduce":
+            if not allow_aiv_prologue_into_gemm or any(
+                ops[gpos].parallel_split == "n_split" for gpos in gemm_positions
+            ):
                 return None
 
     # Exact Multi-Consumer Tensor Hyperedge DRAM & L2 Handoff Accounting
-    has_aic = any(op.unit in ("AIC", "CV_MIX") for op in ops)
-    has_aiv = any(op.unit in ("AIV", "CV_MIX") for op in ops)
     has_produced_meta = all(bool(op.produced_tensors) for op in ops[:-1])
 
     dram_unfused = sum(
@@ -452,12 +458,14 @@ def search_periodic_ring_fusion(
         3) Number of kernel launches
     """
     segments = segment_periodic_ring(nodes)
-    total_raw_candidates = 0
-    total_legal_candidates = 0
-    segment_reports = []
-    optimal_groups: List[FusedSubgraphSpec] = []
+    has_barriers = any(op.is_barrier for op in nodes)
+    has_wrap_edge = any(
+        is_wrap for op in nodes for _, is_wrap in _iter_outgoing_edges(op)
+    )
 
-    for seg_idx, (chain, seg_crosses_wrap) in enumerate(segments):
+    def _solve_one_segment(
+        chain: List[int], seg_crosses_wrap: bool
+    ) -> Tuple[Tuple[float, int, int], List[FusedSubgraphSpec], int, int, int]:
         m = len(chain)
         u_chain = _unroll_segment_chain(chain, nodes)
         u_to_pos = {u_id: pos for pos, u_id in enumerate(u_chain)}
@@ -529,8 +537,6 @@ def search_periodic_ring_fusion(
 
         seg_raw = len(cand_cache)
         seg_legal = sum(1 for c in cand_cache.values() if c is not None)
-        total_raw_candidates += seg_raw
-        total_legal_candidates += seg_legal
 
         # Exact Latency-First DP over the Order-Ideal DAG:
         # Primary objective: predicted execution + dispatch latency `sum(t_op_us + t_launch_us)`
@@ -561,28 +567,68 @@ def search_periodic_ring_fusion(
         cur_mask = full_mask
         while cur_mask != 0:
             prev_entry = dp_prev[cur_mask]
-            assert prev_entry is not None, f"Order-Ideal DP failed to cover segment {seg_idx} at mask {cur_mask}"
+            assert prev_entry is not None, f"Order-Ideal DP failed to cover segment at mask {cur_mask}"
             prev_mask, grp = prev_entry
             seg_groups.append(grp)
             cur_mask = prev_mask
         seg_groups.reverse()
+        return dp_cost[full_mask], seg_groups, len(ideals), seg_raw, seg_legal
 
+    total_raw_candidates = 0
+    total_legal_candidates = 0
+    segment_reports = []
+    optimal_groups: List[FusedSubgraphSpec] = []
+
+    if (not has_barriers) and has_wrap_edge and len(nodes) > 1:
+        # Zero-barrier periodic ring: evaluate all cyclic cuts so `Tail -> Next-Layer Head` can fuse!
+        n_ring = len(nodes)
+        best_rot_res = None
+        best_rot_chain: List[int] = list(range(n_ring))
+        for rot in range(n_ring):
+            rot_chain = [(rot + k) % n_ring for k in range(n_ring)]
+            res_rot = _solve_one_segment(rot_chain, seg_crosses_wrap=(rot > 0))
+            if best_rot_res is None or res_rot[0] < best_rot_res[0]:
+                best_rot_res = res_rot
+                best_rot_chain = rot_chain
+        assert best_rot_res is not None
+        _, seg_groups, n_ideals, seg_raw, seg_legal = best_rot_res
+        total_raw_candidates += seg_raw
+        total_legal_candidates += seg_legal
         for g in seg_groups:
             g.group_id = len(optimal_groups)
             optimal_groups.append(g)
-
         segment_reports.append(
             {
-                "segment_id": seg_idx,
-                "length": m,
-                "num_order_ideals": len(ideals),
-                "crosses_layer_boundary": seg_crosses_wrap,
-                "op_names": [nodes[i].name for i in chain],
+                "segment_id": 0,
+                "length": n_ring,
+                "num_order_ideals": n_ideals,
+                "crosses_layer_boundary": any(g.crosses_layer_boundary for g in seg_groups),
+                "op_names": [nodes[i].name for i in best_rot_chain],
                 "raw_subgraphs": seg_raw,
                 "legal_pruned_subgraphs": seg_legal,
                 "selected_groups": [g.op_names for g in seg_groups],
             }
         )
+    else:
+        for seg_idx, (chain, seg_crosses_wrap) in enumerate(segments):
+            _, seg_groups, n_ideals, seg_raw, seg_legal = _solve_one_segment(chain, seg_crosses_wrap)
+            total_raw_candidates += seg_raw
+            total_legal_candidates += seg_legal
+            for g in seg_groups:
+                g.group_id = len(optimal_groups)
+                optimal_groups.append(g)
+            segment_reports.append(
+                {
+                    "segment_id": seg_idx,
+                    "length": len(chain),
+                    "num_order_ideals": n_ideals,
+                    "crosses_layer_boundary": seg_crosses_wrap,
+                    "op_names": [nodes[i].name for i in chain],
+                    "raw_subgraphs": seg_raw,
+                    "legal_pruned_subgraphs": seg_legal,
+                    "selected_groups": [g.op_names for g in seg_groups],
+                }
+            )
 
     # Aggregate 1-layer and full-model metrics
     layer_dram_unfused = sum(g.dram_bytes_unfused for g in optimal_groups)

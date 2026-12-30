@@ -641,6 +641,80 @@ class TestKVCacheAndTechniqueRegistry(unittest.TestCase):
             self.assertEqual(tm_ext["total_registered_techniques"], 26)
             self.assertIn("verified_zero_copy_shm_ipc", tm_ext["adopted_ids"])
 
+    def test_dp_audit_regression_counterexamples(self):
+        """Regression tests for all L3 & L4.2 DP counterexamples surfaced by independent audit."""
+        from enterprise_engine.bucket_planner import (
+            make_enterprise_concurrency_profile,
+            solve_anchored_optimal_buckets,
+            solve_optimal_buckets,
+        )
+        from hw_opt_framework import l3_fusion_search as l3
+        from hw_opt_framework.l4_bucketing import WorkloadSample, solve_joint_dp_buckets
+        from hw_opt_framework.schemas import OpNode
+
+        # 1. Multi-GEMM pruning must NOT bypass MIX/n_split/full_row_reduce rules
+        g_multi = [
+            OpNode(0, "g1", "ffn", "AIC", False, 1024, 128, 128, successors=[1], is_gemm=True,
+                   parallel_split="n_split", reduction_kind="elementwise"),
+            OpNode(1, "g2", "ffn", "AIC", False, 1024, 128, 128, successors=[2], is_gemm=True,
+                   parallel_split="n_split", reduction_kind="elementwise"),
+            OpNode(2, "norm", "ffn", "AIV", False, 0, 128, 128, successors=[], is_gemm=False,
+                   parallel_split="m_split", reduction_kind="full_row_reduce"),
+        ]
+        self.assertIsNone(
+            l3._check_and_cost_subgraph([0, 1, 2], g_multi, HardwareSpec(), 1, "HCCS", allow_cv_mix_epilogue=False)
+        )
+        self.assertIsNone(
+            l3._check_and_cost_subgraph([0, 1, 2], g_multi, HardwareSpec(), 1, "HCCS", allow_cv_mix_epilogue=True)
+        )
+
+        # 2. Zero-barrier periodic ring A->B->C->next(A) must be able to fuse C with next-layer A
+        g_ring = [
+            OpNode(0, "A", "s", "AIV", False, 0, 65536, 4096, successors=[1],
+                   produced_tensors=[{"name": "t_ab", "bytes": 4096, "persisted": False, "consumers": [{"dst": 1, "wrap": False}]}]),
+            OpNode(1, "B", "s", "AIV", False, 0, 4096, 4096, successors=[2],
+                   produced_tensors=[{"name": "t_bc", "bytes": 4096, "persisted": False, "consumers": [{"dst": 2, "wrap": False}]}]),
+            OpNode(2, "C", "s", "AIV", False, 0, 4096, 65536, successors=[0], is_wrap_edge_out=True,
+                   produced_tensors=[{"name": "t_ca", "bytes": 65536, "persisted": False, "consumers": [{"dst": 0, "wrap": True}]}]),
+        ]
+        r_ring = l3.search_periodic_ring_fusion(g_ring, HardwareSpec(), max_group_len=2)
+        self.assertIn(["C", "A"], [g["op_names"] for g in r_ring["selected_fused_subgraphs"]])
+
+        # 3. Runtime bucket DP: oversized budget must NOT backtrack into -1
+        self.assertEqual(solve_optimal_buckets({1: 1, 2: 1, 3: 1, 4: 1}, 7, 4), [1, 2, 3, 4])
+
+        # 4. Runtime bucket DP: mandatory anchor enforced inside DP preserves exact optimality ([1,2,5] cost 26 < 40)
+        self.assertEqual(solve_optimal_buckets({1: 13, 2: 17, 3: 6, 4: 14, 5: 16}, 3, 5, (1,)), [1, 2, 5])
+
+        # 5. Runtime anchored DP: free buckets can land BETWEEN anchors (zero waste for B=2!)
+        self.assertEqual(solve_anchored_optimal_buckets({2: 1.0}, 5, 10, (1, 4, 8)), [1, 2, 4, 8, 10])
+
+        # 6. Normalized enterprise mixture sums cleanly to 1.0
+        prof = make_enterprise_concurrency_profile()
+        self.assertAlmostEqual(sum(prof.values()), 1.0, places=6)
+        self.assertEqual(solve_anchored_optimal_buckets(prof), [1, 4, 8, 13, 18, 23, 32])
+
+        # 7. Offline joint DP: user mandatory bucket beats auto crossover & non-monotone picks k < max_k
+        samples = [WorkloadSample(b, 4096, p) for b, p in [(1, 0.01), (2, 0.98), (10, 0.01)]]
+        p1 = solve_joint_dp_buckets(
+            samples,
+            {"a": lambda b, s: b, "b": lambda b, s: b + (1 if b == 1 else -0.1)},
+            {"zero": lambda b, s: 0.0},
+            max_graphs=2,
+            mandatory_buckets=[2],
+        )
+        self.assertEqual(p1["optimal_buckets"], [2, 10])
+        self.assertAlmostEqual(p1["expected_layer_us"], 1.98, places=3)
+
+        p2 = solve_joint_dp_buckets(
+            [WorkloadSample(1, 4096, 0.01), WorkloadSample(2, 4096, 0.99)],
+            {"a": lambda b, s: 10.0 if b == 1 else 1.0},
+            {"zero": lambda b, s: 0.0},
+            max_graphs=2,
+        )
+        self.assertEqual(p2["optimal_buckets"], [2])
+        self.assertAlmostEqual(p2["expected_layer_us"], 1.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

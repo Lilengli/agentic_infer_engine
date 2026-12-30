@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -306,19 +307,23 @@ def solve_joint_dp_buckets(
         if moe_winner_at_b[cand_bs[idx]] != moe_winner_at_b[cand_bs[idx + 1]]:
             crossover_bs.append(cand_bs[idx])
 
-    # Build enforced boundary set: always include max_b + auto-detected crossover_bs,
-    # then add mandatory scenario buckets ONLY if they do not redundantly crowd a crossover point
-    # (|b_m - b_c| <= 1) and keep at least 2 free slots for DP across the main traffic range.
-    forced_set = {max_b}
+    # Build enforced boundary set:
+    #   1) Hard user constraints (`max_b` + `mandatory_buckets`) ALWAYS take strict priority; raise if infeasible.
+    #   2) Auto-detected `crossover_bs` remain in `cand_bs` for the DP to freely choose, and are only promoted
+    #      to soft-forced boundaries when spare budget remains without displacing ANY user mandatory bucket.
+    hard_forced = set(mandatory)
+    if len(hard_forced) > max_k:
+        raise ValueError(
+            f"Mandatory buckets {sorted(hard_forced)} (count={len(hard_forced)}) exceed max_graphs={max_k}."
+        )
+    forced_set = set(hard_forced)
+    # Keep at least 2 free slots for DP when max_b > 8 (unless hard user constraints already take more)
+    soft_cap = max(len(hard_forced), max_k - 2) if max_b > 8 else max_k
     for b_c in crossover_bs:
-        if len(forced_set) < max_k and 1 <= b_c <= max_b:
-            forced_set.add(b_c)
-    max_forced = max(len(forced_set), max_k - 2) if max_b > 8 else max_k
-    for b_m in mandatory:
-        if len(forced_set) >= max_forced:
+        if len(forced_set) >= soft_cap:
             break
-        if 1 <= b_m <= max_b and not any(abs(b_m - b_c) <= 1 for b_c in crossover_bs):
-            forced_set.add(b_m)
+        if 1 <= b_c <= max_b and not any(abs(b_c - b_m) <= 1 for b_m in hard_forced):
+            forced_set.add(b_c)
     forced_sorted = sorted(forced_set)
 
     # Precompute interval cost C(l, r): all samples with cand_bs[l] <= B <= cand_bs[r] padded to cand_bs[r].
@@ -363,10 +368,17 @@ def solve_joint_dp_buckets(
             dp[k][r] = best_val
             prev[k][r] = best_p
 
-    # Reconstruct optimal K = max_k bucket endpoints covering up to cand_bs[m_len - 1] == max_b
+    # Pick optimal bucket count k across ALL feasible 1 <= k <= max_k (handles non-monotonic latencies!)
+    best_k = min(range(1, max_k + 1), key=lambda k: (dp[k][m_len - 1], k))
+    if not math.isfinite(dp[best_k][m_len - 1]):
+        raise RuntimeError(
+            f"No feasible bucket schedule covering forced boundaries {forced_sorted} within max_graphs={max_k}."
+        )
+
+    # Reconstruct optimal K = best_k bucket endpoints covering up to cand_bs[m_len - 1] == max_b
     chosen_indices: List[int] = []
-    cur_r = m_len - 1
-    cur_k = max_k
+    cur_r: Optional[int] = m_len - 1
+    cur_k = best_k
     while cur_k >= 1 and cur_r is not None:
         chosen_indices.append(cur_r)
         cur_r = prev[cur_k][cur_r]
@@ -409,7 +421,7 @@ def solve_joint_dp_buckets(
         "max_graphs": max_graphs,
         "optimal_buckets": buckets,
         "detected_moe_crossover_points": crossover_bs,
-        "expected_layer_us": round(dp[max_k][m_len - 1], 3),
+        "expected_layer_us": round(dp[best_k][m_len - 1], 3),
         "expected_pad_waste_pct": round(pad_waste_pct, 2),
         "bucket_bindings": bucket_bindings,
     }

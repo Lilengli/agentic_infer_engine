@@ -959,9 +959,15 @@ def build_precision_ring_dag_s2(
         connect_tensor(n_router, "router_logits", t_tokens * model.num_experts * bf16_b, [(n_topk, False)])
         connect_tensor(
             n_topk,
-            "topk_route_meta",
-            p_pairs * 8,
-            [(first_moe_consumer, False), (n_wsum, False)],
+            "topk_indices",
+            p_pairs * 4,
+            [(first_moe_consumer, False)],
+        )
+        connect_tensor(
+            n_topk,
+            "topk_weights",
+            p_pairs * 4,
+            [(n_wsum, False)],
         )
         if n_compact is not None:
             connect_tensor(n_compact, "moe_grouped_in", gate_up_in_bytes, [(n_gate_up, False)])
