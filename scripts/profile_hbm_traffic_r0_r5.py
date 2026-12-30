@@ -351,17 +351,41 @@ def parse_profiler_dir(prof_dir: Path, active_steps: int) -> Dict[str, Any]:
                 detected_cols = fields
                 source_file = sf.name
 
-    # Parse L2 Cache hit rate if l2_cache*.csv was emitted
+    # Parse L2 Cache hit rate if l2_cache*.csv was emitted (or inline in summary CSV)
     l2_hit_pct: Optional[float] = None
-    for lf in l2_files:
+    for lf in l2_files + summary_files:
         with lf.open("r", encoding="utf-8", errors="ignore", newline="") as f:
             reader = csv.DictReader(f)
             if not reader.fieldnames:
                 continue
             low_map = {c.lower().strip(): c for c in reader.fieldnames}
-            hit_col = next((orig for lc, orig in low_map.items() if "hit" in lc and "rate" not in lc), None)
-            miss_col = next((orig for lc, orig in low_map.items() if "miss" in lc and "rate" not in lc), None)
-            rate_col = next((orig for lc, orig in low_map.items() if "hit" in lc and "rate" in lc), None)
+            is_l2_file = "l2_cache" in lf.name.lower()
+            hit_col = next(
+                (
+                    orig
+                    for lc, orig in low_map.items()
+                    if ("hit" in lc) and ("rate" not in lc) and ("ratio" not in lc) and (is_l2_file or "l2" in lc)
+                ),
+                None,
+            )
+            miss_col = next(
+                (
+                    orig
+                    for lc, orig in low_map.items()
+                    if ("miss" in lc) and ("rate" not in lc) and ("ratio" not in lc) and (is_l2_file or "l2" in lc)
+                ),
+                None,
+            )
+            rate_col = next(
+                (
+                    orig
+                    for lc, orig in low_map.items()
+                    if ("hit" in lc) and ("rate" in lc or "ratio" in lc) and (is_l2_file or "l2" in lc)
+                ),
+                None,
+            )
+            if not (hit_col and miss_col) and not rate_col:
+                continue
             tot_hit = 0.0
             tot_miss = 0.0
             rates: List[float] = []
@@ -593,7 +617,7 @@ def _run_stage_worker(args: argparse.Namespace) -> int:
         f"L2Hit={record['l2_hit_rate_pct']}% | mode={record['pmu_metric_used']}/{record['pmu_exec_mode']}/{record['pmu_parse_mode']} | cols={record['detected_cols']}",
         flush=True,
     )
-    destroy_distributed(ctx)
+    destroy_distributed()
     return 0
 
 
@@ -610,6 +634,11 @@ def main() -> int:
     p.add_argument("--clean-steps", type=int, default=100, help="Unprofiled ACLGraph decode steps for exact TPOT")
     p.add_argument("--active-steps", type=int, default=5, help="Active pure-Decode steps inside PMU profiler")
     p.add_argument("--out-dir", type=str, default="/tmp/hbm_traffic_r0_r5")
+    p.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Re-run all stages even if a valid stage_result.json already exists in --out-dir",
+    )
     p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--stage", type=str, default="", help=argparse.SUPPRESS)
     args = p.parse_args()
@@ -623,6 +652,25 @@ def main() -> int:
 
     results: List[Dict[str, Any]] = []
     for st_id in wanted:
+        existing_json = out_dir / st_id / "stage_result.json"
+        if (not args.no_resume) and existing_json.is_file():
+            try:
+                cached = json.loads(existing_json.read_text(encoding="utf-8"))
+                if (
+                    cached.get("batch_size") == args.batch_size
+                    and cached.get("prompt_len") == args.prompt_len
+                    and float(cached.get("measured_total_gb_per_step", 0.0)) > 0.0
+                ):
+                    print(
+                        f"\n>>> Reusing completed stage {st_id} from {existing_json} "
+                        f"(TPOT={cached['clean_aclgraph_tpot_ms']:.2f}ms, "
+                        f"PMU={cached['measured_total_gb_per_step']:.3f}GB; pass --no-resume to force rerun)",
+                        flush=True,
+                    )
+                    results.append(cached)
+                    continue
+            except Exception:
+                pass
         print(f"\n>>> Running isolated single-card PMU stage: {st_id} ...", flush=True)
         cmd = [
             sys.executable,
