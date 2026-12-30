@@ -13,16 +13,16 @@
 | 模块文件 | 对应层级/节点 | 核心功能 |
 | :--- | :--- | :--- |
 | `hw_opt_framework/schemas.py` | 全流程状态总线 | 7 个标准 JSON 工件（`00_hw_profile.json` ～ `06_e2e_audit_report.json`）数据结构与序列化 |
-| `hw_opt_framework/l0_modeler.py` | `S0` (`L0.1–L0.5`) | 零拟合参数 3 段 Tile 流水线模型（含 `L1` 布局突发带宽效率 $\eta_{\text{layout}}$ 与微算子固定开销）、2 级内存（`DRAM ↔ SRAM`）、容量边界、`npu-smi info -t topo` 解析与 HCCS 岛提取、$\alpha$-$\beta$ 通信模型、NPU 实测/CPU 离线双模式 |
+| `hw_opt_framework/l0_modeler.py` | `S0` (`L0.1–L0.5`) | 零拟合参数 3 段 Tile 流水线模型（含 `L1` 布局突发带宽效率 $\eta_{\text{layout}}$ 与微算子固定开销）、2 级内存（`DRAM ↔ SRAM`）、容量边界、`npu-smi info -t topo` 解析与 HCCS 岛提取、$\alpha$-$\beta$ 通信模型、**`L0.5` 实测 Stream（`aclrtGetStreamAvailableNum`）与图显存资源预算探测**（未探测前 `7` 仅作保守回退） |
 | `hw_opt_framework/l1_l5_planner.py` | `S1–S2` (`L5.1 + L1 ↔ L0`) | 拓扑岛并行骨架规划（DP 优先 > 岛内 TP > 按需 EP > 跨岛 PP）、`3+1` 非对称拓扑告警、模块混合精度与厂商 Shape 断崖检查、**MoE `Indexed`（$B\cdot K$）vs `Compact`（$\text{UniqE}(B)+t_{\text{group}}$）拐点建模与 `[E,N,K]`/`[E,K,N]` 布局带宽耦合**、将 `AllReduce` 与 `Quant/Dequant` 节点写回周期环形计算图 |
 | `hw_opt_framework/l3_fusion_search.py` | `S3` (`L3.1–L3.4`) | 多分支张量超边周期环形 DAG（含无屏障循环切点）、弱连通/2 层凸性/多 GEMM/`n_split`/SRAM 剪枝、Order-Ideal 延迟优先字典序精确 DP、整数字节与范围标记输出 |
-| `hw_opt_framework/l4_bucketing.py` | `S4/S6` (`L4.2`) | 变长分布 Expected Regret 算子变体筛选、**两阶段硬件延迟 DP 分桶（Stage-1 离线 `L0` 非线性曲线 $\hat{L}(B,S)$ → Stage-2 芯片实测延迟表 $L_{\text{meas}}(B)$）**、SLA 最小锚点原则、以真实硬件延迟税 `LatPadTax` 替代有偏 `Token PadWaste` 目标、投机解码分桶自适应退避 |
+| `hw_opt_framework/l4_bucketing.py` | `S4/S6` (`L4.2`) | 变长分布 Expected Regret 算子变体筛选、**`L0.5` Stream & 图显存双资源约束 2D Pareto-Frontier 两阶段硬件延迟 DP 分桶**（Stage-1 离线 `L0` 非线性曲线 → Stage-2 实测延迟表）、SLA 最小锚点原则、以 `LatPadTax` 替代有偏 `Token PadWaste` 目标、投机解码分桶自适应退避 |
 | `hw_opt_framework/kv_cache_planner.py` | `S1b/S6` (`L4.3 + L0.3`) | PagedAttention vs Contiguous 自动判定、昇腾 910B2C `block_size (16/32/64/128)` 启发式效率打分、前缀复用命中率与防抖动（Thrashing Guard）评估 |
 | `hw_opt_framework/technique_registry.py` | `S1b`（全技术规划中枢） | **架构保真铁律**下的 25 项主流系统/复用技术插件注册表（覆盖 6 条 `L0` 物理轴）、`REQUIRES / CONFLICTS / SYNERGIZES` 关系图求解器与决策矩阵 `01b_technique_matrix.json`（注意：矩阵的 `ADOPTED` 表示规划推荐，实际是否启用以执行端 `DispatchAuditLog` 为准） |
 | `hw_opt_framework/spec_decode.py` | `S4/S6` (`L4.4 + L0→L5 级联`) | 投机解码开关（`off \| auto \| on`）：基于 `L0.1/L0.2/L0.3` 区分 Dense 与 MoE 活跃专家膨胀计算最优 $K^*$、受益并发上限 $B_{\text{sd\_max}}$，与 `G4` 统一 `1.10×` 准入门槛 |
 | `hw_opt_framework/gate_validator.py` | `G0–G6` & 诊断路由 | 全 7 级 Hard Gate 自动检查器（区分离线规划与 `--strict-live` 发布验收，**`G4/G6` 改用硬件延迟税 `LatPadTax <= 10%` 替代 `Token PadWaste` 硬门禁**，拦截空报告/预设回退/无损冲突/容量不足）+ 同范围整数字节 PMU 瓶颈诊断路由器 |
 | `musmith_npu/plan_dispatch.py` | `S6 → 运行时`（最小闭环） | 将 `02/03/05` 或独立 `plan.json` 编译为 `ExecutionPlan`，直接驱动 `SpecializedEngine` 与 `EnterpriseReplicaWorker`（含逐桶 `bucket_variants` 分派）并产出 `DispatchAuditLog` |
-| `scripts/profile_hbm_traffic_r0_r5.py` / `verify_scenario1_r0_r5_quality.py` / `verify_dp_heldout_910b.py` | `S5/S7`（实机测试与优化） | 910B2C 硬件 PMU 主存流量对账（`MemoryAccess`）、真实权重 `R0–R5` 全词表 KL/近似平局质量审计、保留形状 DP 排序验证与真实 `ACLGraph` 独立轨迹回放 |
+| `scripts/profile_hbm_traffic_r0_r5.py` / `verify_scenario1_r0_r5_quality.py` / `verify_dp_heldout_910b.py` / `probe_aclgraph_capacity_910b.py` | `S0/S5/S7`（实机探测与验收） | 910B2C 硬件 PMU 主存流量对账、真实权重 `R0–R5` 全词表质量审计、保留形状 DP 排序与真实 `ACLGraph` 轨迹回放、**`L0.5` 4×7 `FULL/PIECEWISE` 捕图容量与 Stream/HBM 实测探针** |
 | `hw_opt_framework/cli.py` | 统一命令行 | `python -m hw_opt_framework {probe-l0, plan-s1-s2, plan-techniques, search-l3, plan-l4, validate-gate [--strict-live], diagnose, run-demo}` |
 
 ---

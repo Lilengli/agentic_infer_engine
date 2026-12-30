@@ -467,8 +467,51 @@ def compute_capacity_roofline(
     }
 
 
+def query_ascend_stream_available_num() -> Optional[int]:
+    """L0.5 runtime probe: query remaining Ascend ACL Streams via `aclrtGetStreamAvailableNum`.
+
+    Tries official CANN Python binding `acl.rt.get_stream_available_num()` first, then falls back
+    to `ctypes` `libascendcl.so:aclrtGetStreamAvailableNum`. Returns None cleanly on non-NPU hosts.
+    """
+    # 1. Official CANN Python ACL API (acl.rt.get_stream_available_num)
+    try:
+        import acl  # type: ignore
+
+        if hasattr(acl, "rt") and hasattr(acl.rt, "get_stream_available_num"):
+            res = acl.rt.get_stream_available_num()
+            if isinstance(res, tuple) and len(res) >= 2:
+                count, ret = res[0], res[1]
+                if int(ret) == 0:
+                    return int(count)
+            elif isinstance(res, int) and res >= 0:
+                return int(res)
+    except Exception:
+        pass
+
+    # 2. Direct ctypes fallback to libascendcl.so: aclError aclrtGetStreamAvailableNum(uint32_t *streamCount)
+    try:
+        import ctypes
+
+        for lib_name in ("libascendcl.so", "libascendcl.so.1"):
+            try:
+                lib = ctypes.CDLL(lib_name)
+                fn = lib.aclrtGetStreamAvailableNum
+                fn.argtypes = [ctypes.POINTER(ctypes.c_uint32)]
+                fn.restype = ctypes.c_int
+                cnt = ctypes.c_uint32(0)
+                ret = fn(ctypes.byref(cnt))
+                if ret == 0:
+                    return int(cnt.value)
+            except OSError:
+                continue
+    except Exception:
+        pass
+
+    return None
+
+
 def probe_live_npu_hardware(hw: HardwareSpec) -> Tuple[HardwareSpec, Optional[TopologyInfo]]:
-    """Probe real Ascend NPU topology via npu-smi and HBM bandwidth via torch_npu (if available)."""
+    """Probe real Ascend NPU topology via npu-smi, HBM bandwidth via torch_npu, and L0.5 Stream budget."""
     topo: Optional[TopologyInfo] = None
     try:
         proc = subprocess.run(
@@ -506,6 +549,15 @@ def probe_live_npu_hardware(hw: HardwareSpec) -> Tuple[HardwareSpec, Optional[To
             dt = time.perf_counter() - t0
             bytes_moved = iters * 2 * n_elems * 4
             hw.hbm_bw_measured_gbs = round((bytes_moved / dt) / 1e9, 2)
+
+            # L0.5 runtime stream budget probe via aclrtGetStreamAvailableNum
+            avail_streams = query_ascend_stream_available_num()
+            if avail_streams is not None and avail_streams > 0:
+                hw.streams_available = avail_streams
+                hw.static_graph_budget_source = "live_probed_l05_streams"
+            if hasattr(torch.npu, "mem_get_info"):
+                free_b, _ = torch.npu.mem_get_info(0)
+                hw.graph_hbm_available_mb = round((free_b / (1024**2)) * 0.15, 2)
     except Exception:
         pass
 
@@ -519,6 +571,7 @@ def run_l0_probe(
     topo_file: Optional[str] = None,
     live_npu: bool = False,
     target_max_seq_len: int = 4096,
+    graph_capacity_json: Optional[str] = None,
 ) -> Dict[str, object]:
     """Execute Node S0 (L0) and write `00_hw_profile.json`."""
     hw = HardwareSpec()
@@ -530,6 +583,26 @@ def run_l0_probe(
         hw, topo = probe_live_npu_hardware(hw)
         live_topo_ok = topo is not None and topo.source == "npu-smi-live"
     live_bw_ok = hw.hbm_bw_measured_gbs is not None
+
+    # Optional ingestion of live L0.5 graph capacity probe (`scripts/probe_aclgraph_capacity_910b.py`)
+    if graph_capacity_json:
+        import json
+
+        cap_blob = json.loads(Path(graph_capacity_json).read_text(encoding="utf-8"))
+        if cap_blob.get("streams_available") is not None:
+            hw.streams_available = int(cap_blob["streams_available"])
+        if cap_blob.get("streams_per_graph") is not None:
+            hw.streams_per_graph = max(1, int(cap_blob["streams_per_graph"]))
+        if cap_blob.get("graph_hbm_available_mb") is not None:
+            hw.graph_hbm_available_mb = float(cap_blob["graph_hbm_available_mb"])
+        if cap_blob.get("graph_hbm_base_mb_per_graph") is not None:
+            hw.graph_hbm_base_mb_per_graph = float(cap_blob["graph_hbm_base_mb_per_graph"])
+        if cap_blob.get("graph_hbm_per_slot_mb") is not None:
+            hw.graph_hbm_per_slot_mb = float(cap_blob["graph_hbm_per_slot_mb"])
+        if cap_blob.get("max_verified_graphs") is not None:
+            hw.max_static_graphs = int(cap_blob["max_verified_graphs"])
+        hw.static_graph_budget_source = "live_probed_l05"
+
     if topo is None:
         if topo_file:
             topo = parse_npu_smi_topo(Path(topo_file).read_text(encoding="utf-8"), source=topo_file)
@@ -557,14 +630,29 @@ def run_l0_probe(
             missing_live.append("torch_npu live HBM bandwidth")
 
     profile = {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "node": "S0",
         "probe_provenance": {
             "live_requested": bool(live_npu),
             "live_topo_ok": live_topo_ok,
             "live_bw_ok": live_bw_ok,
+            "live_streams_ok": hw.streams_available is not None,
             "missing_live_items": missing_live,
             "source": "live_npu" if (live_topo_ok and live_bw_ok) else topo.source,
+        },
+        "l05_graph_resource_budget": {
+            "budget_source": hw.static_graph_budget_source,
+            "conservative_fallback_max_graphs": hw.max_static_graphs,
+            "streams_available": hw.streams_available,
+            "streams_per_graph": hw.streams_per_graph,
+            "graph_hbm_available_mb": hw.graph_hbm_available_mb,
+            "graph_hbm_base_mb_per_graph": hw.graph_hbm_base_mb_per_graph,
+            "graph_hbm_per_slot_mb": hw.graph_hbm_per_slot_mb,
+            "note": (
+                "Probed live on Ascend NPU via aclrtGetStreamAvailableNum / graph capture probe."
+                if hw.static_graph_budget_source != "conservative_unprobed_fallback"
+                else "Conservative unprobed experimental budget (7); NOT a fixed Ascend 910B2C hardware ceiling. Run scripts/probe_aclgraph_capacity_910b.py to calibrate true Stream & HBM budgets."
+            ),
         },
         "hardware": to_dict(hw),
         "topology": to_dict(topo),

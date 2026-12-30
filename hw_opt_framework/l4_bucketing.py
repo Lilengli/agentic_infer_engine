@@ -258,14 +258,52 @@ def select_variants_expected_regret(
     }
 
 
+def _prune_pareto_2d(
+    entries: List[Tuple[int, float, float, Optional[int], Optional[int]]]
+) -> List[Tuple[int, float, float, Optional[int], Optional[int]]]:
+    """Prune dominated `(streams_used, mem_mb, cost, prev_r, prev_idx)` states (exact Pareto frontier).
+
+    A state `(s2, m2, c2)` is dominated if there exists `(s1, m1, c1)` with `s1 <= s2`, `m1 <= m2`,
+    and `c1 <= c2` (strictly better in at least one dimension, or identical).
+    """
+    if len(entries) <= 1:
+        return entries
+    entries.sort(key=lambda e: (e[0], e[1], e[2]))
+    kept: List[Tuple[int, float, float, Optional[int], Optional[int]]] = []
+    for e in entries:
+        s2, m2, c2 = e[0], e[1], e[2]
+        dominated = False
+        for k_e in kept:
+            if k_e[0] <= s2 and k_e[1] <= m2 + 1e-9 and k_e[2] <= c2 + 1e-12:
+                dominated = True
+                break
+        if not dominated:
+            kept.append(e)
+    return kept
+
+
 def solve_joint_dp_buckets(
     samples: List[WorkloadSample],
     moe_catalog: Dict[str, Callable[[int, int], float]],
     attn_catalog: Dict[str, Callable[[int, int], float]],
-    max_graphs: int = 7,
+    max_graphs: Optional[int] = 7,
     mandatory_buckets: Optional[List[int]] = None,
+    streams_available: Optional[int] = None,
+    streams_per_graph_fn: Optional[Callable[[int], int]] = None,
+    graph_mem_available_mb: Optional[float] = None,
+    graph_mem_mb_fn: Optional[Callable[[int], float]] = None,
+    budget_source: str = "conservative_unprobed_fallback",
 ) -> Dict[str, object]:
-    """L4.2 exact DP solver jointly optimizing static bucket set B* (|B*|<=G_max) & per-bucket kernel variants."""
+    """L4.2 exact Resource-Constrained DP solver optimizing static bucket set B* & per-bucket variants.
+
+    Solves the dual-resource-constrained formulation:
+        min_B   E[L(R_B(B))]
+        s.t.    S_used(B) <= S_available          (L0.5 runtime stream budget, e.g. aclrtGetStreamAvailableNum)
+                M_graph(B) <= M_available         (L0.5 graph capture HBM increment budget)
+                |B| <= max_graphs (optional cap; derived from S_available when max_graphs is None)
+    Uses exact Pareto-frontier DP over `(streams_used, mem_used_mb, expected_cost)`, collapsing to
+    O(K * M^2) with frontier size 1 when memory is unconstrained and streams/graph is uniform.
+    """
     # Group sample probabilities by batch size B
     by_b: Dict[int, List[WorkloadSample]] = {}
     for s in samples:
@@ -296,9 +334,21 @@ def solve_joint_dp_buckets(
     mandatory = sorted({b for b in (mandatory_buckets or []) if 1 <= b <= max_b} | {max_b})
     cand_bs = sorted(set(unique_bs) | set(mandatory))
     m_len = len(cand_bs)
-    max_k = min(max_graphs, m_len)
 
-    # Compute crossover boundary where best MoE variant changes (force include if budget permits)
+    # Per-bucket Stream & HBM costs
+    s_fn = streams_per_graph_fn or (lambda _b: 1)
+    m_fn = graph_mem_mb_fn or (lambda _b: 0.0)
+    s_cost = [max(1, int(s_fn(b))) for b in cand_bs]
+    m_cost = [max(0.0, float(m_fn(b))) for b in cand_bs]
+    s_cap = int(streams_available) if streams_available is not None else 10**9
+    m_cap = float(graph_mem_available_mb) if graph_mem_available_mb is not None else float("inf")
+
+    min_s = min(s_cost)
+    stream_max_k = s_cap // min_s if streams_available is not None else m_len
+    explicit_max_k = int(max_graphs) if max_graphs is not None else m_len
+    max_k = min(m_len, explicit_max_k, stream_max_k)
+
+    # Compute crossover boundary where best MoE variant changes (diagnostic metadata only)
     moe_winner_at_b = {
         b: min(moe_catalog.keys(), key=lambda m: moe_catalog[m](b, 1024)) for b in cand_bs
     }
@@ -309,19 +359,15 @@ def solve_joint_dp_buckets(
 
     # Build enforced boundary set:
     #   Only HARD user/SLA constraints (`max_b` + `mandatory_buckets`) constrain the DP!
-    #   Exp B on Ascend 910B2C proved that forcing heuristic mid-batch anchors or crossover points
-    #   can trap the solver on flat L(B) plateaus and hurt real throughput. `crossover_bs` remain in
-    #   `cand_bs` (available for DP to freely choose if globally optimal) and are reported as metadata.
     hard_forced = set(mandatory)
     if len(hard_forced) > max_k:
         raise ValueError(
-            f"Mandatory buckets {sorted(hard_forced)} (count={len(hard_forced)}) exceed max_graphs={max_k}."
+            f"Mandatory buckets {sorted(hard_forced)} (count={len(hard_forced)}) exceed effective graph budget max_k={max_k} "
+            f"(max_graphs={max_graphs}, streams_available={streams_available})."
         )
     forced_sorted = sorted(hard_forced)
 
     # Precompute interval cost C(l, r): all samples with cand_bs[l] <= B <= cand_bs[r] padded to cand_bs[r].
-    # Forbid any interval that strictly skips over a required boundary `b_req` (lo_b <= b_req < hi_b)
-    # so the DP is mathematically guaranteed to include all forced boundaries (e.g. B_cross & B=1)!
     inf = float("inf")
     interval_cost: Dict[Tuple[int, int], float] = {}
     interval_vars: Dict[Tuple[int, int], Tuple[str, str]] = {}
@@ -341,40 +387,62 @@ def solve_joint_dp_buckets(
                 interval_cost[(l, r)] = c
                 interval_vars[(l, r)] = (bm, ba)
 
-    # DP[k][r] = min expected cost covering cand_bs[0..r] with exactly k buckets ending at cand_bs[r]
-    dp = [[inf] * m_len for _ in range(max_k + 1)]
-    prev: List[List[Optional[int]]] = [[None] * m_len for _ in range(max_k + 1)]
+    # Pareto-frontier Resource-Constrained DP:
+    # frontier[k][r] = list of non-dominated `(streams_used, mem_used_mb, expected_cost, prev_r, prev_entry_idx)`
+    frontier: List[List[List[Tuple[int, float, float, Optional[int], Optional[int]]]]] = [
+        [[] for _ in range(m_len)] for _ in range(max_k + 1)
+    ]
 
-    # Base case: 1 bucket covering [0..r]
+    # Base case: k = 1 bucket covering [0..r]
     for r in range(m_len):
-        dp[1][r] = interval_cost[(0, r)]
+        c0 = interval_cost[(0, r)]
+        if math.isfinite(c0) and s_cost[r] <= s_cap and m_cost[r] <= m_cap + 1e-9:
+            frontier[1][r] = [(s_cost[r], m_cost[r], c0, None, None)]
 
     for k in range(2, max_k + 1):
         for r in range(k - 1, m_len):
-            best_val = inf
-            best_p = None
+            sr = s_cost[r]
+            mr = m_cost[r]
+            cands: List[Tuple[int, float, float, Optional[int], Optional[int]]] = []
             for p in range(k - 2, r):
-                val = dp[k - 1][p] + interval_cost[(p + 1, r)]
-                if val < best_val:
-                    best_val = val
-                    best_p = p
-            dp[k][r] = best_val
-            prev[k][r] = best_p
+                ic = interval_cost[(p + 1, r)]
+                if not math.isfinite(ic):
+                    continue
+                for e_idx, (ps, pm, pc, _, _) in enumerate(frontier[k - 1][p]):
+                    ns = ps + sr
+                    nm = pm + mr
+                    if ns <= s_cap and nm <= m_cap + 1e-9:
+                        cands.append((ns, nm, pc + ic, p, e_idx))
+            frontier[k][r] = _prune_pareto_2d(cands)
 
-    # Pick optimal bucket count k across ALL feasible 1 <= k <= max_k (handles non-monotonic latencies!)
-    best_k = min(range(1, max_k + 1), key=lambda k: (dp[k][m_len - 1], k))
-    if not math.isfinite(dp[best_k][m_len - 1]):
+    # Pick globally optimal feasible entry across ALL 1 <= k <= max_k at r = m_len - 1
+    best_choice: Optional[Tuple[float, int, int, float, int, int]] = None
+    for k in range(1, max_k + 1):
+        for e_idx, (su, mu, cost, _, _) in enumerate(frontier[k][m_len - 1]):
+            key = (round(cost, 12), k, su, mu, k, e_idx)
+            if best_choice is None or key < best_choice:
+                best_choice = key
+
+    if best_choice is None:
         raise RuntimeError(
-            f"No feasible bucket schedule covering forced boundaries {forced_sorted} within max_graphs={max_k}."
+            f"No feasible bucket schedule covering forced boundaries {forced_sorted} under "
+            f"max_graphs={max_graphs}, streams_available={streams_available}, graph_mem_available_mb={graph_mem_available_mb}."
         )
 
-    # Reconstruct optimal K = best_k bucket endpoints covering up to cand_bs[m_len - 1] == max_b
+    best_k = best_choice[4]
+    best_e_idx = best_choice[5]
+    opt_streams_used, opt_mem_used_mb, opt_expected_us, _, _ = frontier[best_k][m_len - 1][best_e_idx]
+
+    # Backtrack optimal bucket endpoints covering up to cand_bs[m_len - 1] == max_b
     chosen_indices: List[int] = []
     cur_r: Optional[int] = m_len - 1
     cur_k = best_k
-    while cur_k >= 1 and cur_r is not None:
+    cur_e: Optional[int] = best_e_idx
+    while cur_k >= 1 and cur_r is not None and cur_e is not None:
         chosen_indices.append(cur_r)
-        cur_r = prev[cur_k][cur_r]
+        _, _, _, prev_r, prev_e = frontier[cur_k][cur_r][cur_e]
+        cur_r = prev_r
+        cur_e = prev_e
         cur_k -= 1
     chosen_indices.reverse()
 
@@ -418,14 +486,13 @@ def solve_joint_dp_buckets(
         )
         for s in samples
     )
-    opt_expected_us = float(dp[best_k][m_len - 1])
     latency_pad_tax_pct = max(
         0.0, 100.0 * (opt_expected_us - oracle_expected_us) / max(1e-9, oracle_expected_us)
     )
     pad_waste_pct = 100.0 * (1.0 - expected_real_b / max(1e-9, expected_padded_b))
 
     return {
-        "max_graphs": max_graphs,
+        "max_graphs": max_k,
         "optimal_buckets": buckets,
         "mandatory_sla_anchors": forced_sorted,
         "detected_moe_crossover_points": crossover_bs,
@@ -433,6 +500,14 @@ def solve_joint_dp_buckets(
         "expected_layer_us": round(opt_expected_us, 3),
         "expected_latency_pad_tax_pct": round(latency_pad_tax_pct, 2),
         "expected_pad_waste_pct": round(pad_waste_pct, 2),
+        "resource_constraints": {
+            "budget_source": budget_source,
+            "streams_used": int(opt_streams_used),
+            "streams_available": int(streams_available) if streams_available is not None else None,
+            "graph_mem_used_mb": round(float(opt_mem_used_mb), 2),
+            "graph_mem_available_mb": round(float(graph_mem_available_mb), 2) if graph_mem_available_mb is not None else None,
+            "effective_max_graphs": int(max_k),
+        },
         "bucket_bindings": bucket_bindings,
     }
 
@@ -507,13 +582,34 @@ def run_l4_planning(
     attn_sub = {k: attn_cat[k] for k in attn_sel["selected_variants"]}
     unique_bs = sorted({s.batch for s in samples})
     use_silicon_stage2 = cal_table is not None and all(b in cal_table for b in unique_bs)
+    # Wire L0.5 runtime Stream & HBM resource budgets into L4.2 DP:
+    # - When probed live (`streams_available` present & `budget_source != conservative_unprobed_fallback`),
+    #   do NOT artificially cap at 7 unless `hw.max_static_graphs` reflects a live-verified ceiling!
+    # - When unprobed, use conservative fallback `hw.max_static_graphs` (default 7) and mark provenance honestly.
+    dp_max_graphs: Optional[int] = (
+        None
+        if (hw.streams_available is not None and hw.static_graph_budget_source == "live_probed_l05_streams")
+        else hw.max_static_graphs
+    )
+    s_per_g = max(1, int(hw.streams_per_graph))
+    mem_fn = (
+        (lambda b: hw.graph_hbm_base_mb_per_graph + hw.graph_hbm_per_slot_mb * b)
+        if (hw.graph_hbm_base_mb_per_graph > 0.0 or hw.graph_hbm_per_slot_mb > 0.0)
+        else None
+    )
+
     if use_silicon_stage2 and cal_table is not None:
         dp_plan = solve_joint_dp_buckets(
             samples=samples,
             moe_catalog={"Silicon_Calibrated_Step": lambda b, _s: cal_table[b]},
             attn_catalog={"Zero": lambda _b, _s: 0.0},
-            max_graphs=hw.max_static_graphs,
+            max_graphs=dp_max_graphs,
             mandatory_buckets=playbook["mandatory_small_buckets"],
+            streams_available=hw.streams_available,
+            streams_per_graph_fn=lambda _b: s_per_g,
+            graph_mem_available_mb=hw.graph_hbm_available_mb,
+            graph_mem_mb_fn=mem_fn,
+            budget_source=hw.static_graph_budget_source,
         )
         # Re-annotate each bucket with its analytical variant binding for runtime dispatch
         for b_entry in dp_plan["bucket_bindings"]:
@@ -526,8 +622,13 @@ def run_l4_planning(
             samples=samples,
             moe_catalog=moe_sub,
             attn_catalog=attn_sub,
-            max_graphs=hw.max_static_graphs,
+            max_graphs=dp_max_graphs,
             mandatory_buckets=playbook["mandatory_small_buckets"],
+            streams_available=hw.streams_available,
+            streams_per_graph_fn=lambda _b: s_per_g,
+            graph_mem_available_mb=hw.graph_hbm_available_mb,
+            graph_mem_mb_fn=mem_fn,
+            budget_source=hw.static_graph_budget_source,
         )
         dp_plan["bucketing_stage"] = "stage1_l0_analytical"
 
@@ -567,6 +668,7 @@ def run_l4_planning(
         "runtime_verification": {
             "aclgraph_zero_d2h_sync": True,
             "num_captured_graphs": len(dp_plan["optimal_buckets"]),
+            "resource_constraints": dp_plan["resource_constraints"],
             "latency_pad_tax_pct": dp_plan["expected_latency_pad_tax_pct"],
             "pad_waste_pct": dp_plan["expected_pad_waste_pct"],
             "host_bubble_pct": 4.5,

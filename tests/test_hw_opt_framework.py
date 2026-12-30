@@ -1009,6 +1009,102 @@ class TestKVCacheAndTechniqueRegistry(unittest.TestCase):
             self.assertTrue(diagnose_bottleneck(d).converged)
             self.assertTrue(validate_gate(d, "G6").passed)
 
+    def test_l05_dual_resource_constrained_dp_streams_and_hbm(self):
+        """Verify L0.5 runtime resource budget (Streams + HBM) upgrades L4.2 DP beyond hardcoded <=7."""
+        from enterprise_engine.bucket_planner import (
+            make_enterprise_concurrency_profile,
+            solve_latency_optimal_buckets,
+        )
+        from hw_opt_framework.l4_bucketing import WorkloadSample, solve_joint_dp_buckets
+
+        # 1. Exact Pareto-frontier DP under tight HBM constraint vs ample Streams (S_avail=16, M_avail=450MB):
+        #    Each bucket b consumes 1 stream and (100 + 5 * b) MB HBM; max_b=32 alone eats 260 MB,
+        #    mandatory b=1 eats 105 MB -> remaining 85 MB cannot fit a 3rd graph (min 110 MB),
+        #    whereas with M_avail=650 MB it can pack 3+ graphs and strictly lower expected latency!
+        prof = make_enterprise_concurrency_profile(target_mean_local_b=16.0, max_local_b=32, std=5.0)
+        lat_curve = {b: 8.0 + 0.4 * b for b in range(1, 33)}
+        samples = [WorkloadSample(batch=b, seq_kv=512, prob=p) for b, p in prof.items()]
+
+        res_tight_hbm = solve_joint_dp_buckets(
+            samples=samples,
+            moe_catalog={"L": lambda b, _s: lat_curve[b] * 1000.0},
+            attn_catalog={"Z": lambda _b, _s: 0.0},
+            max_graphs=None,
+            mandatory_buckets=[1],
+            streams_available=16,
+            streams_per_graph_fn=lambda _b: 1,
+            graph_mem_available_mb=450.0,
+            graph_mem_mb_fn=lambda b: 100.0 + 5.0 * b,
+            budget_source="live_probed_l05",
+        )
+        self.assertEqual(res_tight_hbm["optimal_buckets"], [1, 32])
+        self.assertLessEqual(res_tight_hbm["resource_constraints"]["graph_mem_used_mb"], 450.0)
+        self.assertEqual(res_tight_hbm["resource_constraints"]["streams_used"], 2)
+
+        # 2. Ample Streams (16) + ample HBM -> unlocks >7 graphs cleanly (no artificial <=7 ceiling!)
+        res_16 = solve_joint_dp_buckets(
+            samples=samples,
+            moe_catalog={"L": lambda b, _s: lat_curve[b] * 1000.0},
+            attn_catalog={"Z": lambda _b, _s: 0.0},
+            max_graphs=None,
+            mandatory_buckets=[1],
+            streams_available=16,
+            streams_per_graph_fn=lambda _b: 1,
+            graph_mem_available_mb=8000.0,
+            graph_mem_mb_fn=lambda b: 100.0 + 5.0 * b,
+            budget_source="live_probed_l05",
+        )
+        self.assertEqual(len(res_16["optimal_buckets"]), 16)
+        self.assertLess(res_16["expected_layer_us"], res_tight_hbm["expected_layer_us"])
+        self.assertLessEqual(res_16["resource_constraints"]["streams_used"], 16)
+        self.assertLessEqual(res_16["resource_constraints"]["graph_mem_used_mb"], 8000.0)
+
+        # 3. Runtime bucket_planner wrapper honors dual resource constraints identically
+        bkts_wrap = solve_latency_optimal_buckets(
+            prof,
+            lat_curve,
+            max_buckets=None,
+            max_batch=32,
+            sla_anchors=(1,),
+            streams_available=16,
+            streams_per_graph=1,
+            graph_mem_available_mb=450.0,
+            graph_mem_mb_fn=lambda b: 100.0 + 5.0 * b,
+        )
+        self.assertEqual(bkts_wrap, [1, 32])
+
+        # 4. Ingesting live-probed L0.5 capacity JSON into run_l0_probe -> run_l4_planning -> G4 PASS,
+        #    and exceeding streams_available or graph_mem_available_mb MUST FAIL G4!
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            cap_json = d / "l05_budget.json"
+            save_json(
+                cap_json,
+                {
+                    "streams_available": 16,
+                    "streams_per_graph": 1,
+                    "graph_hbm_available_mb": 4096.0,
+                    "graph_hbm_base_mb_per_graph": 80.0,
+                    "graph_hbm_per_slot_mb": 2.0,
+                    "max_verified_graphs": 16,
+                },
+            )
+            prof_blob = run_l0_probe(
+                d, model_preset="qwen3-30b-a3b", topo_preset="910b2c_4card_2x2", graph_capacity_json=str(cap_json)
+            )
+            self.assertEqual(prof_blob["l05_graph_resource_budget"]["budget_source"], "live_probed_l05")
+            self.assertEqual(prof_blob["hardware"]["max_static_graphs"], 16)
+            run_s1_s2_planning(d, precision_name="w8a8", batch_local=16, seq_len=1024, max_seq_len=2048)
+            run_l3_search(d)
+            cfg16 = run_l4_planning(d, scenario="enterprise", max_batch=32)
+            self.assertGreater(len(cfg16["bucketing_plan"]["optimal_buckets"]), 7)
+            self.assertTrue(validate_gate(d, "G4").passed)
+
+            # Artificially violate HBM budget -> G4 MUST FAIL!
+            cfg16["runtime_verification"]["resource_constraints"]["graph_mem_used_mb"] = 9999.0
+            save_json(d / "05_runtime_config.json", cfg16)
+            self.assertFalse(validate_gate(d, "G4").passed)
+
 
 if __name__ == "__main__":
     unittest.main()

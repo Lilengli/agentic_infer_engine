@@ -47,8 +47,16 @@ class HardwareSpec:
     cv_mix_ffts_sync_us: float = 1.5
     kn_layout_bw_efficiency: float = 0.90
     moe_compact_group_overhead_us: float = 10.0
-    # Runtime ceilings (L0.5)
+    # Runtime resource budgets (L0.5 — dynamically probed at runtime, NOT fixed hardware constants!)
+    # `max_static_graphs=7` is strictly a conservative unprobed fallback until live L0.5 probing
+    # (`aclrtGetStreamAvailableNum` + HBM delta measurement) calibrates the true resource budget.
     max_static_graphs: int = 7
+    static_graph_budget_source: str = "conservative_unprobed_fallback"
+    streams_available: Optional[int] = None
+    streams_per_graph: int = 1
+    graph_hbm_available_mb: Optional[float] = None
+    graph_hbm_base_mb_per_graph: float = 0.0
+    graph_hbm_per_slot_mb: float = 0.0
     hccl_default_base_port: int = 60000
     hccl_port_stride: int = 100
     # Interconnect Hockney alpha-beta parameters: (alpha_us, bw_gbs)

@@ -119,19 +119,52 @@ def solve_optimal_buckets(
 def solve_latency_optimal_buckets(
     batch_weights: Dict[int, float],
     latency_table_ms: Dict[int, float],
-    max_buckets: int = 7,
+    max_buckets: Optional[int] = 7,
     max_batch: int = 32,
     sla_anchors: Sequence[int] = (1,),
+    streams_available: Optional[int] = None,
+    streams_per_graph: int = 1,
+    graph_mem_available_mb: Optional[float] = None,
+    graph_mem_mb_fn: Optional[object] = None,
 ) -> List[int]:
-    """Hardware-Latency-Driven DP Bucket Planner (Stage-2 silicon-calibrated L4.2 solver).
+    """Resource-Constrained Hardware-Latency DP Bucket Planner (Stage-2 L4.2 solver).
 
-    Directly minimizes expected step execution time `sum_b w[b] * L(bucket(b))` using only
-    SLA-minimal anchors (default `(1,)`) so flat hardware latency plateaus can be intentionally
-    padded to invest scarce ACLGraph slots on steep high-batch slopes.
+    Solves:
+        min_B   sum_b w[b] * L(bucket(b))
+        s.t.    S_used(B) <= S_available  (L0.5 runtime stream budget)
+                M_graph(B) <= M_available (L0.5 graph capture HBM budget)
+                |B| <= max_buckets (optional cap; derived from streams_available when None)
     """
+    eff_max_bkt = int(max_buckets) if max_buckets is not None else int(max_batch)
+    if streams_available is not None:
+        eff_max_bkt = min(eff_max_bkt, max(1, int(streams_available) // max(1, int(streams_per_graph))))
+
+    if graph_mem_available_mb is not None and callable(graph_mem_mb_fn):
+        # Delegate to exact Pareto-frontier dual-resource DP in hw_opt_framework.l4_bucketing
+        from hw_opt_framework.l4_bucketing import WorkloadSample, solve_joint_dp_buckets
+
+        tot = sum(v for b, v in batch_weights.items() if 1 <= b <= max_batch and v > 0) or 1.0
+        samples = [
+            WorkloadSample(batch=b, seq_kv=512, prob=float(v) / tot)
+            for b, v in sorted(batch_weights.items())
+            if 1 <= b <= max_batch and v > 0
+        ]
+        res = solve_joint_dp_buckets(
+            samples=samples,
+            moe_catalog={"Measured_Step": lambda b, _s: float(latency_table_ms[b]) * 1000.0},
+            attn_catalog={"Zero": lambda _b, _s: 0.0},
+            max_graphs=eff_max_bkt,
+            mandatory_buckets=list(sla_anchors),
+            streams_available=streams_available,
+            streams_per_graph_fn=lambda _b: max(1, int(streams_per_graph)),
+            graph_mem_available_mb=float(graph_mem_available_mb),
+            graph_mem_mb_fn=graph_mem_mb_fn,  # type: ignore[arg-type]
+        )
+        return [int(b) for b in res["optimal_buckets"]]
+
     return solve_optimal_buckets(
         batch_weights,
-        max_buckets=max_buckets,
+        max_buckets=eff_max_bkt,
         max_batch=max_batch,
         always_include=sla_anchors,
         latency_table_ms=latency_table_ms,

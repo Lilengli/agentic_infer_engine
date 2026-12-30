@@ -48,10 +48,11 @@ def validate_g0(run_dir: str | Path, strict_live: bool = False) -> GateResult:
             ">=1 device & >=1 island",
         ),
         GateCheckItem(
-            "runtime_graph_ceiling_set",
-            hw.get("max_static_graphs", 0) >= 1,
-            str(hw.get("max_static_graphs")),
-            ">= 1",
+            "runtime_graph_budget_defined",
+            hw.get("max_static_graphs", 0) >= 1 or (hw.get("streams_available") or 0) >= 1,
+            f"source={hw.get('static_graph_budget_source', 'conservative_unprobed_fallback')}, "
+            f"cap={hw.get('max_static_graphs')}, streams_avail={hw.get('streams_available')}",
+            ">= 1 (live-probed L0.5 or explicit conservative fallback)",
         ),
     ]
     if prov.get("live_requested", False) or strict_live:
@@ -357,7 +358,15 @@ def validate_g4(run_dir: str | Path, strict_live: bool = False) -> GateResult:
     sd = p5.get("speculative_decoding", {})
     acc = rv.get("e2e_accuracy_3level", {})
 
-    g_ok = int(rv.get("num_captured_graphs", 999)) <= int(hw["max_static_graphs"])
+    rc = rv.get("resource_constraints") or p5.get("bucketing_plan", {}).get("resource_constraints") or {}
+    eff_max_g = int(rc.get("effective_max_graphs") or hw["max_static_graphs"])
+    g_ok = int(rv.get("num_captured_graphs", 999)) <= eff_max_g
+    s_avail = rc.get("streams_available")
+    s_used = rc.get("streams_used")
+    s_ok = True if (s_avail is None or s_used is None) else (int(s_used) <= int(s_avail))
+    m_avail = rc.get("graph_mem_available_mb")
+    m_used = rc.get("graph_mem_used_mb")
+    m_ok = True if (m_avail is None or m_used is None) else (float(m_used) <= float(m_avail) + 1e-6)
     sync_ok = bool(rv.get("aclgraph_zero_d2h_sync", False))
     # Exp B on Ascend 910B2C proved Token PadWaste is a biased proxy under non-linear L(B):
     # a Measured-Latency DP schedule can have 26.5% Token PadWaste yet beat Padding-DP by +4.3% throughput!
@@ -392,7 +401,12 @@ def validate_g4(run_dir: str | Path, strict_live: bool = False) -> GateResult:
     )
 
     checks = [
-        GateCheckItem("captured_graphs_within_ceiling", g_ok, str(rv.get("num_captured_graphs")), f"<= {hw['max_static_graphs']}"),
+        GateCheckItem(
+            "captured_graphs_within_l05_budget",
+            g_ok and s_ok and m_ok,
+            f"graphs={rv.get('num_captured_graphs')}/{eff_max_g}, streams={s_used}/{s_avail}, mem_mb={m_used}/{m_avail} ({rc.get('budget_source', hw.get('static_graph_budget_source', 'fallback'))})",
+            f"graphs<={eff_max_g} & S_used<=S_avail & M_graph<=M_avail",
+        ),
         GateCheckItem("aclgraph_zero_d2h_sync", sync_ok, str(sync_ok), "True"),
         pad_check,
         GateCheckItem("host_bubble_within_limit", host_ok, f"{rv.get('host_bubble_pct')}%", "<= 10.0%"),

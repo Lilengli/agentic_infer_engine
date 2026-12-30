@@ -13,7 +13,7 @@ flowchart TD
     Start(["输入: 模型结构 + 真实权重 + 变长负载分布 P(B,S) + SLA目标"]) --> S0
 
     subgraph P0 ["Phase 0: 硬件底座与理论天花板 (L0)"]
-        S0["S0: 硬件探测与二层内存/流水线建模\nL0.1 算力流水 + L0.2 DRAM-SRAM + L0.3 容量 + L0.4 拓扑 + L0.5 运行时上限"]
+        S0["S0: 硬件探测与二层内存/流水线/L0.5资源预算建模\nL0.1 算力流水 + L0.2 DRAM-SRAM + L0.3 容量 + L0.4 拓扑\nL0.5 实测运行时Stream(aclrtGetStreamAvailableNum)与图显存预算"]
         G0{"G0 核验:\n硬件参数实测校准?\n拓扑岛与显存边界无误?"}
         S0 --> G0
     end
@@ -54,7 +54,7 @@ flowchart TD
     G3 -- "PASS (04_kernel_bench.json)" --> S6
 
     subgraph P4 ["Phase 4: 计划驱动运行时装配与真机验证 (L4 + plan_dispatch)"]
-        S6["S6: 计划驱动执行图与场景运行时 (L4.1-L4.4 + plan.json)\nExecutionPlan 驱动 ACLGraph 捕图(<=G_max) & 逐桶变体分派\n两阶段硬件延迟DP分桶(离线L0非线性->实测L_meas) + SLA最小锚点 + KV治理"]
+        S6["S6: 计划驱动执行图与场景运行时 (L4.1-L4.4 + plan.json)\nExecutionPlan 驱动 ACLGraph 捕图(受L0.5 Stream与图显存双约束) & 逐桶变体分派\n两阶段硬件延迟DP分桶(离线L0非线性->实测L_meas) + SLA最小锚点 + KV治理"]
         G4{"G4 核验 (区分离线规划 vs --strict-live 发布):\n上游 G3 已过 & 真实权重全词表/近似平局精度达标?\nDispatchAuditLog 与设备 Trace 对账一致?\n零图捕获同步报错 & LatPadTax<=10% (PadWaste仅诊断) & Host<=10%?"}
         S6 --> G4
     end
@@ -216,12 +216,16 @@ $$T_{\text{link}}(M) = \alpha_{\text{link}} + \frac{M}{BW_{\text{link}}}$$
 ### `L3` 多分支周期环形图 Order-Ideal 精确融合寻优
 将 `Layer[L].Tail` 连回绕边至 `Layer[L+1].Head`，在真实多分支张量超边 DAG 上按硬屏障切段（无屏障周期环枚举全部循环切点），经弱连通、2 层展开凸性、多 GEMM/`n_split` 统一归约规则与 SRAM 容量剪枝后，在 Order-Ideal 格上以精确 DP 求解字典序最小目标 `(sum(T_op + t_launch), sum(Q_DRAM_fused), num_kernels)`；峰值激活显存作为另行核验指标，底层统一存整数字节与统计范围（`transformer_layers_only` vs `full_step`）供 PMU 精确对账。
 
-### `L4.2` 变长分布 Expected Regret 算子筛选与两阶段硬件延迟 DP 分桶
+### `L4.2` 变长分布 Expected Regret 算子筛选与双资源约束两阶段硬件延迟 DP 分桶
 1. 选出至多 $m$ 个核心算子变体 $\mathcal{K}' \subseteq \mathcal{K}$：
    $$\min_{|\mathcal{K}'|\le m}\;\mathbb{E}_{\mathbf{x}\sim P}\!\left[\min_{k\in\mathcal{K}'}T(k,\mathbf{x}) - \min_{k\in\mathcal{K}}T(k,\mathbf{x})\right]$$
-2. **两阶段硬件延迟 DP 与 `LatPadTax` 目标（摒弃有偏 Token PadWaste 代理）**：
-   受硬件静态图上限 $G_{\max}$（如 7）与 **SLA 最小锚点**（默认仅 `[1]` 与 $B_{\max}$，不硬编码中间启发式锚点、不强行锁定拐点）约束，在所有可行 $1 \le k \le G_{\max}$ 中直接最小化期望硬件步延迟（Stage-1 离线使用 `L0` 非线性曲线 $\hat{L}(B, S)$，Stage-2 实机标定后代入芯片实测延迟表 $L_{\text{meas}}(B)$）：
-   $$\min_{\mathcal{B}^*:\,|\mathcal{B}^*|\le G_{\max}}\;\mathbb{E}_{B\sim P}\!\left[L(R_{\mathcal{B}^*}(B))\right], \qquad \text{LatPadTax} = \frac{\mathbb{E}[L(R_{\mathcal{B}^*}(B))] - \mathbb{E}[L(B)]}{\mathbb{E}[L(B)]} \le 10\%$$
+2. **L0.5 运行时双资源约束 + 两阶段硬件延迟 DP 与 `LatPadTax` 目标**：
+   不再将 `7` 写死为昇腾 910B2C 硬件常量，而是由 `L0.5` 运行时动态探测剩余 Stream（`aclrtGetStreamAvailableNum`）与每张静态图的 HBM 显存增量 $M_{\text{graph}}(b)$（未做真机探测前，`7` 仅作为保守实验回退预算 `conservative_unprobed_fallback`）。在 **SLA 最小锚点**（默认 `[1]` 与 $B_{\max}$）约束下，采用 **2D Pareto-Frontier 精确 DP** 联合求解最优桶集合 $\mathcal{B}^*$ 与每桶绑定变体 $k(b)$（Stage-1 离线使用 `L0` 非线性曲线 $\hat{L}(B, S)$，Stage-2 实机标定后代入芯片实测延迟表 $L_{\text{meas}}(B)$）：
+   $$\begin{aligned}
+   \min_{\mathcal{B}^*}\quad & \mathbb{E}_{B\sim P}\!\left[L(R_{\mathcal{B}^*}(B))\right] \\
+   \text{s.t.}\quad & S_{\text{used}}(\mathcal{B}^*) \le S_{\text{available}} \\
+                    & M_{\text{graph}}(\mathcal{B}^*) \le M_{\text{available}}
+   \end{aligned}, \qquad \text{LatPadTax} = \frac{\mathbb{E}[L(R_{\mathcal{B}^*}(B))] - \mathbb{E}[L(B)]}{\mathbb{E}[L(B)]} \le 10\%$$
    - **实证原理（Ascend 910B2C Exp B）**：MoE 单步延迟 $L(B)$ 在中低并发区呈次线性平缓平台、高并发区呈陡峭上升；最小化 `LatPadTax` 会**主动跨过平缓区过填充**（即使 Token PadWaste 升至 $26.5\%$），将稀缺的静态图名额集中加密到高斜率区间，端到端吞吐反超 Padding-Only DP **`+4.3%`**。因此 `Token PadWaste` 仅作为诊断参考，`LatPadTax` 才是 `G4/G6` 的硬门禁。
    - 求解结果连同每桶绑定变体 $k(b)$ 统一编译为 `ExecutionPlan`，经 `plan_dispatch.py` 驱动实机分派与 `DispatchAuditLog` 核验。
 
@@ -237,5 +241,5 @@ $$T_{\text{link}}(M) = \alpha_{\text{link}} + \frac{M}{BW_{\text{link}}}$$
 | `S1–S2` | `01_parallel_plan`, `01b_matrix`, `02_precision_dag` | `G1` | 显存 $\le 92\%$ & `max_B >= target_batch_local`、零跨慢链、`--lossless-only` 无冲突、无 Shape 断崖 | `S1` / `S2` |
 | `S3` | `03_fusion_plan.json` | `G2` | 整数字节 `Q_DRAM` 严格下降、2 层凸性/多 GEMM/`n_split`/SRAM 合规 | `S2` / `S3` |
 | `S4–S5` | `04_kernel_bench.json` | `G3` | 未人为放大随机权重的精确核校验、超核数多轮 0 竞态、实机 ACLGraph 耗时入库、Zero-D2H-Sync | `S5` |
-| `S6` | `05_runtime_config.json` + `execution_plan.json` | `G4` | 桶数 $\le G_{\max}$、投机加速 $\ge 1.10\times$、`LatPadTax <= 10%`（`PadWaste` 仅诊断）、`Host <= 10%`；`--strict-live` 要求 G3 PASS + 真实权重全词表/近似平局精度 + `DispatchAuditLog` | `S5` / `S6` |
+| `S6` | `05_runtime_config.json` + `execution_plan.json` | `G4` | 满足 `L0.5` 双资源预算（$S_{\text{used}}\le S_{\text{avail}}$ & $M_{\text{graph}}\le M_{\text{avail}}$）、投机加速 $\ge 1.10\times$、`LatPadTax <= 10%`（`PadWaste` 仅诊断）、`Host <= 10%`；`--strict-live` 要求 G3 PASS + 真实权重全词表/近似平局精度 + `DispatchAuditLog` | `S5` / `S6` |
 | `S7` | `06_e2e_audit_report.json` | `G5` / `G6` | 报告非空、真实权重同口径对比、负载不均 $\le 10\%$、TTFT/TPOT/吞吐 SLA 达标、`G5 PASS` + 同范围整数字节 PMU 收敛 | `S7` / 诊断路由器 |

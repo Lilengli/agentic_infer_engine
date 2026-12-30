@@ -92,7 +92,7 @@ Store all intermediate structured state files in a run workspace (default: `hw_o
      --draft-source ngram_lookup \
      --accept-rate 0.80
    ```
-2. Select the top-$m$ ($m \le 4$) kernel variants minimizing Expected Regret over the variable-length workload distribution $P(B, S)$ and solve **Two-Stage Hardware-Latency DP buckets** ($\le G_{\max}$) under **SLA-minimal anchors** (default `[1]` only — never hardcode mid-batch heuristic anchors or force crossover pinning, minimizing true **Hardware Latency PadTax** `LatPadTax = (E[L(R(B))] - E[L(B)]) / E[L(B)]` rather than biased Token PadWaste; Stage-1 uses L0 non-linear $\hat{L}(B, S)$, Stage-2 refines on live silicon `calibrated_step_latency_us` from `04_kernel_bench.json`) with automatic per-bucket SpecDecode bypass ($B \le B_{\text{sd\_max}}$ runs `[B, K*+1]`, $B > B_{\text{sd\_max}}$ bypasses to `[B, 1]`):
+2. Select the top-$m$ ($m \le 4$) kernel variants minimizing Expected Regret over the variable-length workload distribution $P(B, S)$ and solve **L0.5 Dual-Resource-Constrained Two-Stage Hardware-Latency DP buckets** ($S_{\text{used}}(\mathcal{B}) \le S_{\text{avail}}$ via `aclrtGetStreamAvailableNum` & $M_{\text{graph}}(\mathcal{B}) \le M_{\text{avail}}$; `7` is strictly an unprobed conservative fallback, never a fixed 910B2C hardware ceiling) under **SLA-minimal anchors** (default `[1]` only, minimizing true **Hardware Latency PadTax** `LatPadTax` rather than biased Token PadWaste; Stage-1 uses L0 non-linear $\hat{L}(B, S)$, Stage-2 refines on live silicon `calibrated_step_latency_us`) with automatic per-bucket SpecDecode bypass:
    ```bash
    python -m hw_opt_framework plan-l4 \
      --run-dir hw_opt_runs/default \
