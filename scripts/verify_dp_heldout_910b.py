@@ -162,7 +162,12 @@ def kendall_tau(xs: List[float], ys: List[float]) -> float:
 
 
 def predict_plan_latency_ms(plan: Dict[str, Any], bsz: int, seq_kv: int) -> float:
-    """Predict full-model single-step decode latency via L0.1/L0.2/L3 DP for a given executable plan."""
+    """Predict full-model single-step decode latency via L0.1/L0.2/L1/L3 DP for a given executable plan.
+
+    Directly feeds `moe_layout` (`nk` burst-contiguous vs `kn` strided) and `moe_dispatch_policy`
+    (`indexed` B*K reads vs `auto`/`compact` deduplicated UniqE reads + compact-group overhead)
+    into `PrecisionSpec -> build_precision_ring_dag_s2 -> search_periodic_ring_fusion`!
+    """
     hw = HardwareSpec()
     model = load_model_spec("qwen3-30b-a3b")
     topo = parse_npu_smi_topo(TOPO_PRESET_TEXTS["910b2c_1card"])
@@ -175,6 +180,8 @@ def predict_plan_latency_ms(plan: Dict[str, Any], bsz: int, seq_kv: int) -> floa
         moe_weight_bits=8,
         moe_act_bits=8,
         lm_head_bits=lm,
+        moe_layout=str(plan.get("moe_layout", "nk")),
+        moe_dispatch_policy=str(plan.get("moe_dispatch_policy", "auto")),
     )
     par = plan_parallelism_s1(hw=hw, topo=topo, model=model, precision=prec, force_dp=1, force_tp=1)
     nodes, _ = build_precision_ring_dag_s2(model, prec, par, hw, batch_local=bsz, seq_len=seq_kv, phase="decode")
@@ -353,14 +360,15 @@ def _run_exp_b_trace_replay(args: argparse.Namespace) -> int:
         ("MeasLat_DP_Free", [int(b) for b in meas_dp_free["optimal_buckets"]]),
     ]
 
-    print("\n" + "=" * 124)
+    print("\n" + "=" * 134)
     print(f"=== [Exp B] LIVE ACLGraph Held-Out Trace Replay ({len(trace)} real NPU steps, KV S={prefix_len}, max_graphs=7) ===")
-    print("=" * 124)
+    print("=" * 134)
     print(
-        f"{'Policy':<18} | {'Buckets':<26} | {'Live(s)':>7} | {'Pred(s)':>7} | {'Tok/s':>7} | {'P50(ms)':>7} | {'P99(ms)':>7} | {'Pad%':>5} | {'Ovf%'}"
+        f"{'Policy':<18} | {'Buckets':<26} | {'Live(s)':>7} | {'Pred(s)':>7} | {'Tok/s':>7} | {'P50(ms)':>7} | {'P99(ms)':>7} | {'LatTax%':>7} | {'Pad%':>5} | {'Ovf%'}"
     )
-    print("-" * 124)
+    print("-" * 134)
 
+    oracle_pred_s = sum(meas_table_ms[b_real] for b_real in trace) / 1000.0
     replay_summary = []
     for pname, bkts in policies:
         plan_obj = ExecutionPlan(plan_id=f"exp_b_{pname}", source="verify_dp_heldout_910b", buckets=bkts)
@@ -401,6 +409,7 @@ def _run_exp_b_trace_replay(args: argparse.Namespace) -> int:
 
         tot_s = sum(live_ms_list) / 1000.0
         pred_s = sum(pred_ms_list) / 1000.0
+        lat_tax_pct = max(0.0, 100.0 * (pred_s - oracle_pred_s) / max(oracle_pred_s, 1e-9))
         tok_s = tot_real / max(tot_s, 1e-9)
         s_sorted = sorted(live_ms_list)
         p50 = s_sorted[int(0.50 * len(s_sorted))]
@@ -408,7 +417,7 @@ def _run_exp_b_trace_replay(args: argparse.Namespace) -> int:
         pad_pct = 100.0 * tot_pad / max(1, tot_real + tot_pad)
         ovf_pct = 100.0 * ovf / len(trace)
         print(
-            f"{pname:<18} | {str(bkts):<26} | {tot_s:7.2f} | {pred_s:7.2f} | {tok_s:7.1f} | {p50:7.2f} | {p99:7.2f} | {pad_pct:4.1f}% | {ovf_pct:4.1f}%"
+            f"{pname:<18} | {str(bkts):<26} | {tot_s:7.2f} | {pred_s:7.2f} | {tok_s:7.1f} | {p50:7.2f} | {p99:7.2f} | {lat_tax_pct:6.2f}% | {pad_pct:4.1f}% | {ovf_pct:4.1f}%"
         )
         replay_summary.append(
             {
@@ -416,6 +425,8 @@ def _run_exp_b_trace_replay(args: argparse.Namespace) -> int:
                 "buckets": bkts,
                 "live_total_s": round(tot_s, 3),
                 "pred_total_s": round(pred_s, 3),
+                "oracle_zero_pad_pred_s": round(oracle_pred_s, 3),
+                "latency_pad_tax_pct": round(lat_tax_pct, 2),
                 "tok_per_sec": round(tok_s, 2),
                 "p50_ms": round(p50, 3),
                 "p99_ms": round(p99, 3),
@@ -429,7 +440,7 @@ def _run_exp_b_trace_replay(args: argparse.Namespace) -> int:
         del w
         if hasattr(torch, "npu"):
             torch.npu.empty_cache()
-    print("=" * 124)
+    print("=" * 134)
 
     out_path = Path(args.out_dir) / "exp_b_trace_replay.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -54,13 +54,13 @@ flowchart TD
     G3 -- "PASS (04_kernel_bench.json)" --> S6
 
     subgraph P4 ["Phase 4: 计划驱动运行时装配与真机验证 (L4 + plan_dispatch)"]
-        S6["S6: 计划驱动执行图与场景运行时 (L4.1-L4.4 + plan.json)\nExecutionPlan 驱动 ACLGraph 捕图(<=G_max) & 逐桶变体分派\n用户硬锚点优先的实测延迟DP分桶 + KV治理 + 四场景策略"]
-        G4{"G4 核验 (区分离线规划 vs --strict-live 发布):\n上游 G3 已过 & 真实权重全词表/近似平局精度达标?\nDispatchAuditLog 与设备 Trace 对账一致?\n零图捕获同步报错 & PadWaste<=15% & Host<=10%?"}
+        S6["S6: 计划驱动执行图与场景运行时 (L4.1-L4.4 + plan.json)\nExecutionPlan 驱动 ACLGraph 捕图(<=G_max) & 逐桶变体分派\n两阶段硬件延迟DP分桶(离线L0非线性->实测L_meas) + SLA最小锚点 + KV治理"]
+        G4{"G4 核验 (区分离线规划 vs --strict-live 发布):\n上游 G3 已过 & 真实权重全词表/近似平局精度达标?\nDispatchAuditLog 与设备 Trace 对账一致?\n零图捕获同步报错 & LatPadTax<=10% (PadWaste仅诊断) & Host<=10%?"}
         S6 --> G4
     end
 
     G4 -- "FAIL 端到端精度漂移或核回退" --> S5
-    G4 -- "FAIL PadWaste过高/图溢出/未实测" --> S6
+    G4 -- "FAIL LatPadTax过高/图溢出/未实测" --> S6
     G4 -- "PASS (05_runtime_config.json + execution_plan.json)" --> S7
 
     subgraph P5 ["Phase 5: 实机端到端优化、多卡压测与闭环审计 (L5.2-L5.4)"]
@@ -122,12 +122,12 @@ flowchart TD
     Fold --> Regret
     Hide --> Regret
 
-    Regret["分布加权 Expected Regret 寻优 (L4.2)\n从候选池选出 m<=4 个最优算子变体 K'\n联合求解静态桶 B*(<=G_max) 与每桶绑定变体 k(b)"]
+    Regret["两阶段分布加权寻优 (L4.2)\n1. Expected Regret 选出 m<=4 个核心算子变体 K'\n2. 硬件延迟DP(离线L0非线性 -> 实测L_meas)在SLA最小锚点下\n最小化 LatPadTax=(E[L(R(B))]-E[L(B)])/E[L(B)] (允许平缓区主动过填充)"]
 
     Regret --> Scen{"场景路由 (L4.4)"}
-    Scen -- "场景一: 低并发/少卡\n(Memory+Launch Bound)" --> S_Low["密小桶[1,2,4,8] + 全图Multi-Step异步\n直通Prefill + L0算力富余触发投机解码/MTP"]
-    Scen -- "场景二: 企业级中高并发\n(TTFT + ITL 双SLA)" --> S_Ent["Continuous Batching + Token-Budget Chunked Prefill\n按单副本 B_local DP最优分桶 + Ragged Prefill"]
-    Scen -- "场景三: 后训练 RL Rollout\n(共享前缀 + 长尾 + 热更新)" --> S_RL["Shared-Prefix KV Clone + 衰减密小桶\n桶边界 O(1) Slot Compaction\n图内词表采样 + In-Place Weight Refit"]
+    Scen -- "场景一: 低并发/少卡\n(Memory+Launch Bound)" --> S_Low["SLA锚点[1] + 延迟DP自由布桶 + 全图异步\n直通Prefill + L0算力富余触发投机解码/MTP"]
+    Scen -- "场景二: 企业级中高并发\n(TTFT + ITL 双SLA)" --> S_Ent["Continuous Batching + Token-Budget Chunked Prefill\n实测延迟DP(跳过平缓区,加密陡坡高并发桶) + Ragged Prefill"]
+    Scen -- "场景三: 后训练 RL Rollout\n(共享前缀 + 长尾 + 热更新)" --> S_RL["Shared-Prefix KV Clone + 衰减延迟DP分桶\n桶边界 O(1) Slot Compaction\n图内词表采样 + In-Place Weight Refit"]
     Scen -- "场景四: 超长上下文\n(KV 带宽与显存主导)" --> S_Long["Paged KV + KV-C8 量化\nSplit-KV FlashDecoding\n长前缀持久化 + Swap/Recompute 择优"]
 ```
 
@@ -142,8 +142,8 @@ flowchart TD
     Q1 -- "YES: 副本忙闲极度不均或热专家倾斜" --> Fix_L5b["回退 S7 (L5.3)\n多维负载路由 / LPT分配 / Prefix亲和 / 热专家均衡"]
     Q1 -- "NO" --> Q2
 
-    Q2{"2. Host Launch 气泡 > 10%\n或 PadWaste > 15%\n或 尾部Straggler > 15% ?"}
-    Q2 -- "YES" --> Fix_L4["回退 S6 (L4.1-L4.3)\n补全ACLGraph去D2H同步 / 重跑DP分桶\n启用桶边界Slot Compaction / Prefix Clone"]
+    Q2{"2. Host Launch 气泡 > 10%\n或 LatPadTax > 10%\n或 尾部Straggler > 15% ?"}
+    Q2 -- "YES" --> Fix_L4["回退 S6 (L4.1-L4.3)\n补全ACLGraph去D2H同步 / 用实测L_meas(B)重跑Stage-2延迟DP(SLA最小锚点)\n启用桶边界Slot Compaction / Prefix Clone"]
     Q2 -- "NO" --> Q3
 
     Q3{"3. 实测 DRAM 流量 Q_actual\n> 1.15 * Q_DRAM_ref ?"}
@@ -195,10 +195,13 @@ $$\text{Speedup}_{\text{SD}}(B, K) = \frac{\tau(K)\cdot T_{\text{verify}}(B, 1)}
 
 ## 三、核心数学公式与约束定义
 
-### `L0.1` 零拟合参数单算子 3 段 Tile 流水线模型
-对任意算子（单算子或融合算子）$v$，在 Tile 切分数 $K_{\text{tile}}$ 下的理想下界耗时：
-$$T_{\text{op}}(v,\mathbf{t})=\max(T_{\text{mem}},T_{\text{cube}},T_{\text{vec}})+\frac{T_{\text{mem}}+T_{\text{cube}}+T_{\text{vec}}-\max(T_{\text{mem}},T_{\text{cube}},T_{\text{vec}})}{K_{\text{tile}}}$$
+### `L0.1` 零拟合参数单算子 3 段 Tile 流水线模型与 `L1` 布局/分派耦合
+对任意算子（单算子或融合算子）$v$，在 Tile 切分数 $K_{\text{tile}}$ 与布局 DMA 突发带宽效率 $\eta_{\text{layout}}$（`[E,N,K]` 突发连续为 $1.0$，`[E,K,N]` 跨步访存为 $\eta_{\text{kn}}\approx 0.90$，**不改变 $Q_{\text{DRAM}}$ 字节数**，仅刻画有效带宽 $BW_{\text{eff}}=\eta_{\text{layout}}\cdot BW_{\text{HBM}}$）下的理想下界耗时：
+$$T_{\text{op}}(v,\mathbf{t})=\max(T_{\text{mem}},T_{\text{cube}},T_{\text{vec}})+\frac{T_{\text{mem}}+T_{\text{cube}}+T_{\text{vec}}-\max(T_{\text{mem}},T_{\text{cube}},T_{\text{vec}})}{K_{\text{tile}}}+t_{\text{meta}}$$
 - 当 $K_{\text{tile}}=1$ 时退化为三者串行之和；当 $K_{\text{tile}}\to\infty$ 时收敛至纯 $\max(T_{\text{mem}},T_{\text{cube}},T_{\text{vec}})$。
+- **MoE 路由分派物理拐点（`Indexed` vs `Compact`）**：`Indexed` 逐 $(B\cdot K)$ 对独立读权重（零分组开销），`Compact` 支付固定分组开销 $t_{\text{group}}$ 将权重读去重为 $\mathbb{E}[\text{UniqE}(B)]$。当去重节省的 HBM 耗时大于 $t_{\text{group}}$ 时自动切换：
+  $$\frac{(B\cdot K - \mathbb{E}[\text{UniqE}(B)])\cdot W_{\text{expert}}}{\eta_{\text{layout}}\cdot BW_{\text{HBM}}} > t_{\text{group}}$$
+  （910B2C W8A8 `[E,N,K]` 实测与模型一致给出拐点 $B_{\text{cross}}=3$：$B\in\{1,2\}$ 走 `Indexed`， $B\ge 3$ 走 `Compact`。）
 - 算子间理想流水线上界：$T_{\text{SOL}}^{\text{pipe}}=\max\!\left(\sum T_{\text{cube}},\;\sum T_{\text{vec}},\;\sum T_{\text{mem}}\right)$；串行参考界：$T_{\text{SOL}}^{\text{serial}}=\sum_v T_{\text{op}}(v,\mathbf{t}_v)$。
 
 ### `L0.2` 两级内存流量模型（`DRAM ↔ 片上 SRAM`）
@@ -213,10 +216,14 @@ $$T_{\text{link}}(M) = \alpha_{\text{link}} + \frac{M}{BW_{\text{link}}}$$
 ### `L3` 多分支周期环形图 Order-Ideal 精确融合寻优
 将 `Layer[L].Tail` 连回绕边至 `Layer[L+1].Head`，在真实多分支张量超边 DAG 上按硬屏障切段（无屏障周期环枚举全部循环切点），经弱连通、2 层展开凸性、多 GEMM/`n_split` 统一归约规则与 SRAM 容量剪枝后，在 Order-Ideal 格上以精确 DP 求解字典序最小目标 `(sum(T_op + t_launch), sum(Q_DRAM_fused), num_kernels)`；峰值激活显存作为另行核验指标，底层统一存整数字节与统计范围（`transformer_layers_only` vs `full_step`）供 PMU 精确对账。
 
-### `L4.2` 变长分布 Expected Regret 算子筛选与联合分桶
+### `L4.2` 变长分布 Expected Regret 算子筛选与两阶段硬件延迟 DP 分桶
 1. 选出至多 $m$ 个核心算子变体 $\mathcal{K}' \subseteq \mathcal{K}$：
    $$\min_{|\mathcal{K}'|\le m}\;\mathbb{E}_{\mathbf{x}\sim P}\!\left[\min_{k\in\mathcal{K}'}T(k,\mathbf{x}) - \min_{k\in\mathcal{K}}T(k,\mathbf{x})\right]$$
-2. 受硬件静态图上限 $G_{\max}$（如 7）与用户硬锚点约束（用户 `mandatory_buckets` 严格优先于自动拐点，且在所有可行 $1 \le k \le G_{\max}$ 中取全局最小，兼容非单调耗时），联合求解最优桶集合 $\mathcal{B}^*$ 与每桶绑定的最优算子变体 $k(b)$，并编译为 `ExecutionPlan` 经 `plan_dispatch.py` 驱动实机分派与 `DispatchAuditLog` 核验。
+2. **两阶段硬件延迟 DP 与 `LatPadTax` 目标（摒弃有偏 Token PadWaste 代理）**：
+   受硬件静态图上限 $G_{\max}$（如 7）与 **SLA 最小锚点**（默认仅 `[1]` 与 $B_{\max}$，不硬编码中间启发式锚点、不强行锁定拐点）约束，在所有可行 $1 \le k \le G_{\max}$ 中直接最小化期望硬件步延迟（Stage-1 离线使用 `L0` 非线性曲线 $\hat{L}(B, S)$，Stage-2 实机标定后代入芯片实测延迟表 $L_{\text{meas}}(B)$）：
+   $$\min_{\mathcal{B}^*:\,|\mathcal{B}^*|\le G_{\max}}\;\mathbb{E}_{B\sim P}\!\left[L(R_{\mathcal{B}^*}(B))\right], \qquad \text{LatPadTax} = \frac{\mathbb{E}[L(R_{\mathcal{B}^*}(B))] - \mathbb{E}[L(B)]}{\mathbb{E}[L(B)]} \le 10\%$$
+   - **实证原理（Ascend 910B2C Exp B）**：MoE 单步延迟 $L(B)$ 在中低并发区呈次线性平缓平台、高并发区呈陡峭上升；最小化 `LatPadTax` 会**主动跨过平缓区过填充**（即使 Token PadWaste 升至 $26.5\%$），将稀缺的静态图名额集中加密到高斜率区间，端到端吞吐反超 Padding-Only DP **`+4.3%`**。因此 `Token PadWaste` 仅作为诊断参考，`LatPadTax` 才是 `G4/G6` 的硬门禁。
+   - 求解结果连同每桶绑定变体 $k(b)$ 统一编译为 `ExecutionPlan`，经 `plan_dispatch.py` 驱动实机分派与 `DispatchAuditLog` 核验。
 
 ---
 
@@ -230,5 +237,5 @@ $$T_{\text{link}}(M) = \alpha_{\text{link}} + \frac{M}{BW_{\text{link}}}$$
 | `S1–S2` | `01_parallel_plan`, `01b_matrix`, `02_precision_dag` | `G1` | 显存 $\le 92\%$ & `max_B >= target_batch_local`、零跨慢链、`--lossless-only` 无冲突、无 Shape 断崖 | `S1` / `S2` |
 | `S3` | `03_fusion_plan.json` | `G2` | 整数字节 `Q_DRAM` 严格下降、2 层凸性/多 GEMM/`n_split`/SRAM 合规 | `S2` / `S3` |
 | `S4–S5` | `04_kernel_bench.json` | `G3` | 未人为放大随机权重的精确核校验、超核数多轮 0 竞态、实机 ACLGraph 耗时入库、Zero-D2H-Sync | `S5` |
-| `S6` | `05_runtime_config.json` + `execution_plan.json` | `G4` | 桶数 $\le G_{\max}$、投机加速 $\ge 1.10\times$、`PadWaste <= 15%`、`Host <= 10%`；`--strict-live` 要求 G3 PASS + 真实权重全词表/近似平局精度 + `DispatchAuditLog` | `S5` / `S6` |
+| `S6` | `05_runtime_config.json` + `execution_plan.json` | `G4` | 桶数 $\le G_{\max}$、投机加速 $\ge 1.10\times$、`LatPadTax <= 10%`（`PadWaste` 仅诊断）、`Host <= 10%`；`--strict-live` 要求 G3 PASS + 真实权重全词表/近似平局精度 + `DispatchAuditLog` | `S5` / `S6` |
 | `S7` | `06_e2e_audit_report.json` | `G5` / `G6` | 报告非空、真实权重同口径对比、负载不均 $\le 10\%$、TTFT/TPOT/吞吐 SLA 达标、`G5 PASS` + 同范围整数字节 PMU 收敛 | `S7` / 诊断路由器 |

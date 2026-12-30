@@ -373,12 +373,23 @@ def _check_and_cost_subgraph(
     boundary_in_bytes = max(0, total_act_reads_unfused - internal_reads_eliminated)
     peak_act_fused = boundary_in_bytes + boundary_out_bytes
 
-    # Unified L0.1 3-stage tile pipeline timing + 910B2C disaggregated CV_MIX L2/FFTS+ cost
+    # Unified L0.1 3-stage tile pipeline timing + layout BW efficiency + fixed micro-op overhead + CV_MIX L2/FFTS+ cost
     total_cube_flops = sum(op.cube_flops for op in ops)
     total_vec_flops = sum(op.vec_flops for op in ops)
     k_tile = max(op.k_tile for op in ops)
     cube_dtype = next((op.cube_dtype for op in ops if op.cube_flops > 0), "bf16")
     vec_dtype = "fp32" if any(op.vec_dtype == "fp32" for op in ops if op.vec_flops > 0) else "bf16"
+    # DRAM-weighted effective layout bandwidth efficiency across ops in subgraph
+    tot_op_dram = sum(
+        op.weight_bytes + op.in_act_bytes + op.out_act_bytes + op.extra_read_bytes for op in ops
+    )
+    if tot_op_dram > 0:
+        eff_bw_ratio = sum(
+            (op.weight_bytes + op.in_act_bytes + op.out_act_bytes + op.extra_read_bytes) * op.bw_efficiency
+            for op in ops
+        ) / tot_op_dram
+    else:
+        eff_bw_ratio = 1.0
 
     t_op, t_mem, t_cube, t_vec, bound = compute_op_timing(
         q_dram_bytes=dram_fused,
@@ -388,7 +399,9 @@ def _check_and_cost_subgraph(
         hw=hw,
         cube_dtype=cube_dtype,
         vec_dtype=vec_dtype,
+        bw_efficiency=eff_bw_ratio,
     )
+    t_op += sum(float(op.extra_overhead_us) for op in ops)
 
     cv_mix_sync_us = 0.0
     if unit == "CV_MIX":

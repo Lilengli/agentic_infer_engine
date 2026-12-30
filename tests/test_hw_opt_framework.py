@@ -39,7 +39,7 @@ from hw_opt_framework.kv_cache_planner import (
     KVCacheWorkloadConfig,
     evaluate_kv_cache_and_radix_tree,
 )
-from hw_opt_framework.schemas import HardwareSpec, PrecisionSpec, save_json
+from hw_opt_framework.schemas import HardwareSpec, PrecisionSpec, load_json, save_json
 from hw_opt_framework.spec_decode import SpecDecodeConfig, evaluate_speculative_decoding
 from hw_opt_framework.technique_registry import (
     DEFAULT_REGISTRY,
@@ -916,6 +916,98 @@ class TestKVCacheAndTechniqueRegistry(unittest.TestCase):
             self.assertAlmostEqual(diag_full.evidence["dram_actual_over_ref"], 1.000, places=2)
             self.assertTrue(validate_gate(d_ok, "G5").passed)
             self.assertTrue(validate_gate(d_ok, "G6").passed)
+
+    def test_exp_a_b_empirical_upgrades_layout_dispatch_and_lat_pad_tax(self):
+        """Regression tests for Ascend 910B2C Exp A (NK/KN + Indexed/Compact) & Exp B (LatPadTax vs PadWaste)."""
+        from enterprise_engine.bucket_planner import (
+            expected_latency_pad_tax,
+            expected_pad_ratio,
+            make_enterprise_concurrency_profile,
+            solve_anchored_optimal_buckets,
+            solve_latency_optimal_buckets,
+        )
+        from scripts.verify_dp_heldout_910b import EXECUTABLE_PLANS, predict_plan_latency_ms
+
+        # 1. Exp A: L0/L1/L3 layout burst efficiency (NK < KN with identical Q_DRAM) & MoE crossover (B<=2 indexed, B>=3 compact)
+        hw = HardwareSpec()
+        model = MODEL_PRESETS["qwen3-30b-a3b"]
+        topo = parse_npu_smi_topo(TOPO_PRESET_TEXTS["910b2c_1card"])
+        p_kn = PrecisionSpec(name="kn", moe_layout="kn", moe_dispatch_policy="indexed")
+        p_nk = PrecisionSpec(name="nk", moe_layout="nk", moe_dispatch_policy="indexed")
+        par = plan_parallelism_s1(hw, topo, model, p_nk, force_dp=1, force_tp=1)
+        n_kn, _ = build_precision_ring_dag_s2(model, p_kn, par, hw, batch_local=1, seq_len=1024)
+        n_nk, _ = build_precision_ring_dag_s2(model, p_nk, par, hw, batch_local=1, seq_len=1024)
+        r_kn = search_periodic_ring_fusion(n_kn, hw, tp=1)
+        r_nk = search_periodic_ring_fusion(n_nk, hw, tp=1)
+        # Exact same DRAM traffic (matching PMU R3=3.501GB vs R4=3.503GB!), strictly faster latency for NK!
+        self.assertEqual(r_kn["metrics"]["layer_dram_bytes_fused_ref"], r_nk["metrics"]["layer_dram_bytes_fused_ref"])
+        self.assertLess(r_nk["metrics"]["full_model_t_fused_with_launch_ms"], r_kn["metrics"]["full_model_t_fused_with_launch_ms"])
+
+        # Held-out Exp A predictions pick P5/P6 at B=1..2 and strictly P6_auto over P5_indexed at B=3 and B=5!
+        p5 = next(p for p in EXECUTABLE_PLANS if p["plan_id"] == "P5_full_w8_nk_cross_indexed")
+        p6 = next(p for p in EXECUTABLE_PLANS if p["plan_id"] == "P6_full_w8_nk_cross_auto")
+        self.assertAlmostEqual(predict_plan_latency_ms(p5, 2, 544), predict_plan_latency_ms(p6, 2, 544), places=4)
+        self.assertLess(predict_plan_latency_ms(p6, 3, 1056), predict_plan_latency_ms(p5, 3, 1056))
+        self.assertLess(predict_plan_latency_ms(p6, 5, 1056), predict_plan_latency_ms(p5, 5, 1056))
+
+        # 2. Exp B: Concave/plateau hardware latency L(B) -> Latency-DP intentionally over-pads flat plateau,
+        #    yielding HIGHER Token PadWaste (>15%) yet STRICTLY LOWER LatPadTax & real latency than Padding-DP,
+        #    AND passes G4 & G6 under LatPadTax<=10% without false rejection!
+        prof = make_enterprise_concurrency_profile(target_mean_local_b=16.0, max_local_b=32, std=5.0)
+        lat_curve = {}
+        for b in range(1, 33):
+            if b <= 3:
+                lat_curve[b] = 7.0 + 1.5 * (b - 1)
+            elif b <= 19:
+                lat_curve[b] = 15.0 + 0.05 * (b - 4)  # flat plateau!
+            else:
+                lat_curve[b] = 15.8 + 0.65 * (b - 19)  # steep high-B slope!
+
+        pad_bkts = solve_anchored_optimal_buckets(prof, max_buckets=7, max_batch=32, anchors=(1, 4, 8))
+        lat_bkts = solve_latency_optimal_buckets(prof, lat_curve, max_buckets=7, max_batch=32, sla_anchors=(1,))
+        pad_tax_of_pad_dp = expected_latency_pad_tax(prof, pad_bkts, lat_curve)
+        pad_tax_of_lat_dp = expected_latency_pad_tax(prof, lat_bkts, lat_curve)
+        tok_waste_of_lat_dp = expected_pad_ratio(prof, lat_bkts)
+
+        self.assertLess(pad_tax_of_lat_dp, pad_tax_of_pad_dp)
+        self.assertGreater(tok_waste_of_lat_dp, 0.15)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            run_l0_probe(d, model_preset="qwen3-30b-a3b", topo_preset="910b2c_4card_2x2")
+            run_s1_s2_planning(d, precision_name="w8a8", batch_local=16, seq_len=1024, max_seq_len=2048)
+            run_l3_search(d)
+            cal_us = {b: v * 1000.0 for b, v in lat_curve.items()}
+            cfg_s2 = run_l4_planning(d, scenario="enterprise", max_batch=32, measured_step_latency_us=cal_us)
+            self.assertEqual(cfg_s2["bucketing_plan"]["bucketing_stage"], "stage2_silicon_calibrated")
+            self.assertLess(cfg_s2["bucketing_plan"]["expected_latency_pad_tax_pct"], 5.0)
+            # Even if Token PadWaste > 15%, G4 MUST PASS because LatPadTax <= 10%!
+            cfg_s2["runtime_verification"]["pad_waste_pct"] = 26.5
+            cfg_s2["runtime_verification"]["latency_pad_tax_pct"] = 3.2
+            save_json(d / "05_runtime_config.json", cfg_s2)
+            self.assertTrue(validate_gate(d, "G4").passed)
+
+            # And G6 diagnose_bottleneck must NOT falsely roll back to S6 when PadWaste=26.5% & LatPadTax=3.2%!
+            save_json(
+                d / "06_e2e_audit_report.json",
+                {
+                    "fairness_audit": {"both_engines_real_weights": True, "same_workload_and_protocol": True},
+                    "multi_card_metrics": {"replica_load_imbalance_pct": 2.0, "zero_cross_dp_lockstep": True},
+                    "sla_check": {"ttft_met": True, "tpot_met": True, "throughput_met": True},
+                    "telemetry": {
+                        "comm_and_replica_idle_pct": 1.0,
+                        "host_bubble_pct": 2.0,
+                        "latency_pad_tax_pct": 3.2,
+                        "pad_waste_pct": 26.5,
+                        "straggler_tail_pct": 1.0,
+                        "dram_scope": "transformer_layers_only",
+                        "msprof_actual_dram_gb_per_step": load_json(d / "03_fusion_plan.json")["metrics"]["full_model_layers_dram_bytes_fused_ref"] / 1e9,
+                        "effective_hbm_bw_util_pct": 85.0,
+                    },
+                },
+            )
+            self.assertTrue(diagnose_bottleneck(d).converged)
+            self.assertTrue(validate_gate(d, "G6").passed)
 
 
 if __name__ == "__main__":

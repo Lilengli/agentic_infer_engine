@@ -92,7 +92,7 @@ Store all intermediate structured state files in a run workspace (default: `hw_o
      --draft-source ngram_lookup \
      --accept-rate 0.80
    ```
-2. Select the top-$m$ ($m \le 4$) kernel variants minimizing Expected Regret over the variable-length workload distribution $P(B, S)$ and solve optimal static buckets ($\le G_{\max}$) with automatic per-bucket SpecDecode bypass ($B \le B_{\text{sd\_max}}$ runs `[B, K*+1]`, $B > B_{\text{sd\_max}}$ bypasses to `[B, 1]`):
+2. Select the top-$m$ ($m \le 4$) kernel variants minimizing Expected Regret over the variable-length workload distribution $P(B, S)$ and solve **Two-Stage Hardware-Latency DP buckets** ($\le G_{\max}$) under **SLA-minimal anchors** (default `[1]` only — never hardcode mid-batch heuristic anchors or force crossover pinning, minimizing true **Hardware Latency PadTax** `LatPadTax = (E[L(R(B))] - E[L(B)]) / E[L(B)]` rather than biased Token PadWaste; Stage-1 uses L0 non-linear $\hat{L}(B, S)$, Stage-2 refines on live silicon `calibrated_step_latency_us` from `04_kernel_bench.json`) with automatic per-bucket SpecDecode bypass ($B \le B_{\text{sd\_max}}$ runs `[B, K*+1]`, $B > B_{\text{sd\_max}}$ bypasses to `[B, 1]`):
    ```bash
    python -m hw_opt_framework plan-l4 \
      --run-dir hw_opt_runs/default \
@@ -118,7 +118,7 @@ Store all intermediate structured state files in a run workspace (default: `hw_o
 ### Phase 4 — `S6` (`L4`: Execution Graph, KV Governance & Scenario Playbook)
 1. Capture static `ACLGraph` buckets (`<= max_static_graphs`), wire static scratchpads, Ragged/Token-Budget packing, Shared-Prefix KV Clone / O(1) Slot Compaction, and scenario-specific policy (`low_batch`, `enterprise`, `rl_rollout`, `long_context`).
 2. Run 3-level accuracy verification (48-layer full-vocab logit fidelity vs unfused ref, multi-step greedy/CB invariance, cross-framework parity vs vLLM) and record results in `05_runtime_config.json`.
-3. Verify **Gate `G4`**:
+3. Verify **Gate `G4`** (checks graph ceiling, Zero-D2H-Sync, **`LatPadTax <= 10%`** with Token PadWaste diagnostic-only, Host bubble `<= 10%`, and in `--strict-live` mode upstream `G3` + live real-weight accuracy):
    ```bash
    python -m hw_opt_framework validate-gate --run-dir hw_opt_runs/default --gate G4
    ```

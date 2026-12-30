@@ -276,14 +276,18 @@ def compute_op_timing(
     hw: HardwareSpec,
     cube_dtype: str = "bf16",
     vec_dtype: str = "fp32",
+    bw_efficiency: float = 1.0,
 ) -> Tuple[float, float, float, float, str]:
     """L0.1 zero-fitting-constant ideal 3-stage intra-op tile pipeline timing.
 
     Formula:
         T_op = max(T_mem, T_cube, T_vec)
              + (T_mem + T_cube + T_vec - max(T_mem, T_cube, T_vec)) / K_tile
+    with layout-aware effective DMA bandwidth `BW_eff = BW_HBM * bw_efficiency`
+    (preserving exact DRAM byte count while capturing [E,N,K] vs [E,K,N] burst efficiency).
     """
-    bw_bytes_per_us = hw.effective_hbm_bw_gbs * 1e3
+    eff_bw_gbs = hw.effective_hbm_bw_gbs * max(0.1, float(bw_efficiency))
+    bw_bytes_per_us = eff_bw_gbs * 1e3
     t_mem_us = q_dram_bytes / bw_bytes_per_us if q_dram_bytes > 0 else 0.0
 
     cube_peak_flops_per_us = (
@@ -340,7 +344,9 @@ def evaluate_op_node(
         hw=hw,
         cube_dtype=op.cube_dtype,
         vec_dtype=op.vec_dtype,
+        bw_efficiency=op.bw_efficiency,
     )
+    t_op += float(op.extra_overhead_us)
     return {
         "op_id": op.op_id,
         "name": op.name,

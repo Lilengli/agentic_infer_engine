@@ -359,7 +359,27 @@ def validate_g4(run_dir: str | Path, strict_live: bool = False) -> GateResult:
 
     g_ok = int(rv.get("num_captured_graphs", 999)) <= int(hw["max_static_graphs"])
     sync_ok = bool(rv.get("aclgraph_zero_d2h_sync", False))
-    pad_ok = float(rv.get("pad_waste_pct", 100.0)) <= 15.0
+    # Exp B on Ascend 910B2C proved Token PadWaste is a biased proxy under non-linear L(B):
+    # a Measured-Latency DP schedule can have 26.5% Token PadWaste yet beat Padding-DP by +4.3% throughput!
+    # Therefore G4 gates on Hardware Latency PadTax (<= 10.0%) when available, keeping Token PadWaste as diagnostic.
+    has_lat_tax = "latency_pad_tax_pct" in rv and rv.get("latency_pad_tax_pct") is not None
+    if has_lat_tax:
+        lat_tax = float(rv["latency_pad_tax_pct"])
+        pad_ok = lat_tax <= 10.0
+        pad_check = GateCheckItem(
+            "latency_pad_tax_within_limit",
+            pad_ok,
+            f"LatPadTax={lat_tax:.2f}% (diag TokenPadWaste={rv.get('pad_waste_pct', 'N/A')}%)",
+            "LatPadTax <= 10.0%",
+        )
+    else:
+        pad_ok = float(rv.get("pad_waste_pct", 100.0)) <= 15.0
+        pad_check = GateCheckItem(
+            "pad_waste_within_limit",
+            pad_ok,
+            f"{rv.get('pad_waste_pct')}% (legacy proxy; record latency_pad_tax_pct)",
+            "<= 15.0%",
+        )
     host_ok = float(rv.get("host_bubble_pct", 100.0)) <= 10.0
     sd_active = bool(sd.get("active", False))
     sd_ok = (not sd_active) or (
@@ -374,7 +394,7 @@ def validate_g4(run_dir: str | Path, strict_live: bool = False) -> GateResult:
     checks = [
         GateCheckItem("captured_graphs_within_ceiling", g_ok, str(rv.get("num_captured_graphs")), f"<= {hw['max_static_graphs']}"),
         GateCheckItem("aclgraph_zero_d2h_sync", sync_ok, str(sync_ok), "True"),
-        GateCheckItem("pad_waste_within_limit", pad_ok, f"{rv.get('pad_waste_pct')}%", "<= 15.0%"),
+        pad_check,
         GateCheckItem("host_bubble_within_limit", host_ok, f"{rv.get('host_bubble_pct')}%", "<= 10.0%"),
         GateCheckItem(
             "speculative_decoding_soundness",
@@ -584,6 +604,8 @@ def diagnose_bottleneck(run_dir: str | Path) -> DiagnosisResult:
         rep.get("multi_card_metrics", {}).get("replica_load_imbalance_pct", 0.0)
     )
     host_bubble_pct = float(tel.get("host_bubble_pct", 0.0))
+    has_lat_tax = "latency_pad_tax_pct" in tel and tel.get("latency_pad_tax_pct") is not None
+    latency_pad_tax_pct = float(tel["latency_pad_tax_pct"]) if has_lat_tax else None
     pad_waste_pct = float(tel.get("pad_waste_pct", 0.0))
     straggler_pct = float(tel.get("straggler_tail_pct", 0.0))
     dram_ratio = q_actual_gb / max(1e-9, q_ref_gb)
@@ -598,6 +620,7 @@ def diagnose_bottleneck(run_dir: str | Path) -> DiagnosisResult:
         "comm_and_replica_idle_pct": comm_idle_pct,
         "replica_load_imbalance_pct": replica_imbalance_pct,
         "host_bubble_pct": host_bubble_pct,
+        "latency_pad_tax_pct": latency_pad_tax_pct,
         "pad_waste_pct": pad_waste_pct,
         "straggler_tail_pct": straggler_pct,
         "dram_scope_used": dram_scope_used,
@@ -635,17 +658,20 @@ def diagnose_bottleneck(run_dir: str | Path) -> DiagnosisResult:
             ],
         )
 
-    # Rule 2: Runtime overhead / PadWaste / Straggler tail (L4)
-    if host_bubble_pct > 10.0 or pad_waste_pct > 15.0 or straggler_pct > 15.0:
+    # Rule 2: Runtime overhead / Hardware Latency PadTax / Straggler tail (L4)
+    # Uses `latency_pad_tax_pct > 10.0%` when available (preventing false S6 rollback when intentional
+    # over-padding on flat L(B) plateaus yields high Token PadWaste yet low Latency PadTax!).
+    pad_bad = (latency_pad_tax_pct > 10.0) if (latency_pad_tax_pct is not None) else (pad_waste_pct > 15.0)
+    if host_bubble_pct > 10.0 or pad_bad or straggler_pct > 15.0:
         return DiagnosisResult(
             converged=False,
-            primary_bottleneck="Runtime dispatch bubble, bucket PadWaste, or straggler tail",
+            primary_bottleneck="Runtime dispatch bubble, bucket Latency PadTax, or straggler tail",
             rollback_node="S6",
             layer_tag="L4.1-L4.3",
             evidence=evidence,
             recommended_actions=[
                 "Capture full-model static ACLGraph (Zero D2H Sync) and overlap Host sampling loop.",
-                "Re-solve L4.2 joint DP buckets around B_cross; enable O(1) Bucket-Boundary Slot Compaction & Prefix Clone.",
+                "Re-solve Stage-2 silicon-calibrated L4.2 Latency DP buckets (SLA-minimal anchors); enable O(1) Slot Compaction & Prefix Clone.",
             ],
         )
 

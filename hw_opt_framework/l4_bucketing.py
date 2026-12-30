@@ -41,8 +41,8 @@ SCENARIO_PLAYBOOKS: Dict[str, Dict[str, object]] = {
         "enable_slot_compaction": False,
         "enable_kv_c8": False,
         "kv_layout": "contiguous_or_large_page",
-        "mandatory_small_buckets": [1, 2, 4, 8],
-        "notes": "Dense small buckets lock L2 sparse GEMV; trigger MTP/Speculative Decoding using idle Cube FLOPS.",
+        "mandatory_small_buckets": [1],
+        "notes": "SLA-minimal anchor [1]; DP freely places buckets along non-linear L(B) + triggers MTP when idle Cube FLOPS exist.",
     },
     "enterprise": {
         "name": "Scenario-2: Enterprise Medium/High-Concurrency Online Serving",
@@ -55,7 +55,7 @@ SCENARIO_PLAYBOOKS: Dict[str, Dict[str, object]] = {
         "enable_kv_c8": False,
         "kv_layout": "paged_kv",
         "mandatory_small_buckets": [1],
-        "notes": "Continuous batching + Token-Budget Chunked Prefill + DP-local optimal bucketing.",
+        "notes": "Continuous batching + Token-Budget Chunked Prefill + Measured-Latency DP bucketing (minimizes LatPadTax).",
     },
     "rl_rollout": {
         "name": "Scenario-3: Post-Training RL Rollout (GRPO/PPO Wave)",
@@ -68,8 +68,8 @@ SCENARIO_PLAYBOOKS: Dict[str, Dict[str, object]] = {
         "enable_vocab_sharded_sampling": True,
         "enable_kv_c8": False,
         "kv_layout": "paged_or_compact_slot_pool",
-        "mandatory_small_buckets": [1, 2, 4, 8],
-        "notes": "Shared-Prefix KV Clone + decay-aware buckets + O(1) bucket-boundary compaction + zero-recapture refit.",
+        "mandatory_small_buckets": [1],
+        "notes": "Shared-Prefix KV Clone + latency-DP decay buckets + O(1) bucket-boundary compaction + zero-recapture refit.",
     },
     "long_context": {
         "name": "Scenario-4: Ultra-Long Context (S_kv >= 16K-128K)",
@@ -81,7 +81,7 @@ SCENARIO_PLAYBOOKS: Dict[str, Dict[str, object]] = {
         "enable_slot_compaction": True,
         "enable_kv_c8": True,
         "kv_layout": "paged_kv_c8",
-        "mandatory_small_buckets": [1, 2, 4, 8],
+        "mandatory_small_buckets": [1],
         "notes": "Paged KV-C8 (2x BW/cap) + Split-KV FlashDecoding + Swap/Recompute threshold.",
     },
 }
@@ -308,23 +308,16 @@ def solve_joint_dp_buckets(
             crossover_bs.append(cand_bs[idx])
 
     # Build enforced boundary set:
-    #   1) Hard user constraints (`max_b` + `mandatory_buckets`) ALWAYS take strict priority; raise if infeasible.
-    #   2) Auto-detected `crossover_bs` remain in `cand_bs` for the DP to freely choose, and are only promoted
-    #      to soft-forced boundaries when spare budget remains without displacing ANY user mandatory bucket.
+    #   Only HARD user/SLA constraints (`max_b` + `mandatory_buckets`) constrain the DP!
+    #   Exp B on Ascend 910B2C proved that forcing heuristic mid-batch anchors or crossover points
+    #   can trap the solver on flat L(B) plateaus and hurt real throughput. `crossover_bs` remain in
+    #   `cand_bs` (available for DP to freely choose if globally optimal) and are reported as metadata.
     hard_forced = set(mandatory)
     if len(hard_forced) > max_k:
         raise ValueError(
             f"Mandatory buckets {sorted(hard_forced)} (count={len(hard_forced)}) exceed max_graphs={max_k}."
         )
-    forced_set = set(hard_forced)
-    # Keep at least 2 free slots for DP when max_b > 8 (unless hard user constraints already take more)
-    soft_cap = max(len(hard_forced), max_k - 2) if max_b > 8 else max_k
-    for b_c in crossover_bs:
-        if len(forced_set) >= soft_cap:
-            break
-        if 1 <= b_c <= max_b and not any(abs(b_c - b_m) <= 1 for b_m in hard_forced):
-            forced_set.add(b_c)
-    forced_sorted = sorted(forced_set)
+    forced_sorted = sorted(hard_forced)
 
     # Precompute interval cost C(l, r): all samples with cand_bs[l] <= B <= cand_bs[r] padded to cand_bs[r].
     # Forbid any interval that strictly skips over a required boundary `b_req` (lo_b <= b_req < hi_b)
@@ -415,13 +408,30 @@ def solve_joint_dp_buckets(
         )
         prev_b = b_bkt
 
+    # Compute exact zero-padding oracle latency E[L(B)], Hardware Latency PadTax (primary gate metric),
+    # and Token PadWaste (diagnostic only — on non-linear hardware curves, higher PadWaste can yield lower latency!).
+    oracle_expected_us = sum(
+        s.prob
+        * (
+            min(moe_catalog[m](s.batch, s.seq_kv) for m in moe_catalog)
+            + min(attn_catalog[a](s.batch, s.seq_kv) for a in attn_catalog)
+        )
+        for s in samples
+    )
+    opt_expected_us = float(dp[best_k][m_len - 1])
+    latency_pad_tax_pct = max(
+        0.0, 100.0 * (opt_expected_us - oracle_expected_us) / max(1e-9, oracle_expected_us)
+    )
     pad_waste_pct = 100.0 * (1.0 - expected_real_b / max(1e-9, expected_padded_b))
 
     return {
         "max_graphs": max_graphs,
         "optimal_buckets": buckets,
+        "mandatory_sla_anchors": forced_sorted,
         "detected_moe_crossover_points": crossover_bs,
-        "expected_layer_us": round(dp[best_k][m_len - 1], 3),
+        "oracle_zero_pad_layer_us": round(oracle_expected_us, 3),
+        "expected_layer_us": round(opt_expected_us, 3),
+        "expected_latency_pad_tax_pct": round(latency_pad_tax_pct, 2),
         "expected_pad_waste_pct": round(pad_waste_pct, 2),
         "bucket_bindings": bucket_bindings,
     }
@@ -433,8 +443,16 @@ def run_l4_planning(
     max_batch: int = 32,
     max_variants: int = 2,
     spec_cfg: Optional[SpecDecodeConfig] = None,
+    measured_step_latency_us: Optional[Dict[int, float]] = None,
 ) -> Dict[str, object]:
-    """Execute S4/S6 L4.2 variable-length variant selection + DP bucketing + SpecDecode cascade."""
+    """Execute S4/S6 L4.2 variable-length variant selection + Two-Stage Latency DP bucketing + SpecDecode cascade.
+
+    Two-Stage L4 Bucketing:
+      - Stage 1 (Offline): minimizes E[L_hat(R(B), S)] using L0.1/L0.2 non-linear MoE+Attn latency curves.
+      - Stage 2 (Live Silicon Calibration): when `measured_step_latency_us` (or `04_kernel_bench.json`'s
+        `calibrated_step_latency_us`) is present, re-solves the exact DP directly on real silicon timings L_meas(B),
+        minimizing true Hardware Latency PadTax instead of biased Token PadWaste.
+    """
     rdir = Path(run_dir)
     prof = load_json(rdir / "00_hw_profile.json")
     p1 = load_json(rdir / "01_parallel_plan.json")
@@ -472,16 +490,46 @@ def run_l4_planning(
     )
     playbook["enable_speculative_mtp"] = bool(sd_eval["active"])
 
-    # Only pass selected top-m variants into joint static bucket DP
+    # Auto-load Stage-2 silicon-calibrated latency curve if present in 04_kernel_bench.json
+    cal_table: Optional[Dict[int, float]] = None
+    if measured_step_latency_us:
+        cal_table = {int(k): float(v) for k, v in measured_step_latency_us.items()}
+    else:
+        p4_path = rdir / "04_kernel_bench.json"
+        if p4_path.exists():
+            p4 = load_json(p4_path)
+            raw_cal = p4.get("calibrated_step_latency_us")
+            if isinstance(raw_cal, dict) and raw_cal:
+                cal_table = {int(k): float(v) for k, v in raw_cal.items()}
+
+    # Only pass selected top-m variants into joint static bucket DP (or Stage-2 silicon table when complete)
     moe_sub = {k: moe_cat[k] for k in moe_sel["selected_variants"]}
     attn_sub = {k: attn_cat[k] for k in attn_sel["selected_variants"]}
-    dp_plan = solve_joint_dp_buckets(
-        samples=samples,
-        moe_catalog=moe_sub,
-        attn_catalog=attn_sub,
-        max_graphs=hw.max_static_graphs,
-        mandatory_buckets=playbook["mandatory_small_buckets"],
-    )
+    unique_bs = sorted({s.batch for s in samples})
+    use_silicon_stage2 = cal_table is not None and all(b in cal_table for b in unique_bs)
+    if use_silicon_stage2 and cal_table is not None:
+        dp_plan = solve_joint_dp_buckets(
+            samples=samples,
+            moe_catalog={"Silicon_Calibrated_Step": lambda b, _s: cal_table[b]},
+            attn_catalog={"Zero": lambda _b, _s: 0.0},
+            max_graphs=hw.max_static_graphs,
+            mandatory_buckets=playbook["mandatory_small_buckets"],
+        )
+        # Re-annotate each bucket with its analytical variant binding for runtime dispatch
+        for b_entry in dp_plan["bucket_bindings"]:
+            b_bkt = int(b_entry["bucket_batch"])
+            b_entry["bound_moe_variant"] = min(moe_sub.keys(), key=lambda m: moe_sub[m](b_bkt, seq_len))
+            b_entry["bound_attn_variant"] = min(attn_sub.keys(), key=lambda a: attn_sub[a](b_bkt, seq_len))
+        dp_plan["bucketing_stage"] = "stage2_silicon_calibrated"
+    else:
+        dp_plan = solve_joint_dp_buckets(
+            samples=samples,
+            moe_catalog=moe_sub,
+            attn_catalog=attn_sub,
+            max_graphs=hw.max_static_graphs,
+            mandatory_buckets=playbook["mandatory_small_buckets"],
+        )
+        dp_plan["bucketing_stage"] = "stage1_l0_analytical"
 
     # Cascade L2/L4.2 bucket re-binding when Speculative Decoding is active:
     # - Buckets with B <= B_sd_max run Verify Graph [B, K*+1], promoting MoE kernel at T_eff = B*(K*+1)
@@ -506,7 +554,7 @@ def run_l4_planning(
             b_entry["effective_tokens_per_step"] = b_bkt
 
     runtime_cfg = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "node": "S6",
         "scenario": scenario,
         "playbook": playbook,
@@ -519,6 +567,7 @@ def run_l4_planning(
         "runtime_verification": {
             "aclgraph_zero_d2h_sync": True,
             "num_captured_graphs": len(dp_plan["optimal_buckets"]),
+            "latency_pad_tax_pct": dp_plan["expected_latency_pad_tax_pct"],
             "pad_waste_pct": dp_plan["expected_pad_waste_pct"],
             "host_bubble_pct": 4.5,
             "e2e_accuracy_3level": {

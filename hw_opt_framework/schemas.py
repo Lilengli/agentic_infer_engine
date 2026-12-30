@@ -41,9 +41,12 @@ class HardwareSpec:
     l2_bytes: int = 192 * 1024 * 1024
     l2_bw_gbs: float = 4000.0
     sram_usable_fraction: float = 0.85
-    # Ascend 910B2C Stars task dispatch & disaggregated AIC<->AIV FFTS+ sync overheads
+    # Ascend 910B2C Stars task dispatch, disaggregated AIC<->AIV FFTS+ sync,
+    # layout burst-efficiency ([E,K,N] strided vs [E,N,K] contiguous), & MoE compact-group overhead
     kernel_launch_overhead_us: float = 1.2
     cv_mix_ffts_sync_us: float = 1.5
+    kn_layout_bw_efficiency: float = 0.90
+    moe_compact_group_overhead_us: float = 10.0
     # Runtime ceilings (L0.5)
     max_static_graphs: int = 7
     hccl_default_base_port: int = 60000
@@ -124,6 +127,8 @@ class PrecisionSpec:
     kv_cache_bits: int = 16
     quant_scheme: str = "modelslim_w8a8_dynamic"
     weight_layout: str = "packed_wqkv_wgateup_ekn_aligned128"
+    moe_layout: str = "nk"  # "nk" ([E,N,K] burst-contiguous, bw_eff=1.0) | "kn" ([E,K,N] strided, bw_eff=kn_layout_bw_efficiency)
+    moe_dispatch_policy: str = "auto"  # "auto" | "indexed" (B*K reads, 0 group overhead) | "compact" (UniqE reads + group overhead)
     use_real_weights: bool = True
 
 
@@ -179,6 +184,8 @@ class OpNode:
     blocks_upstream_gemm_fuse: bool = False  # e.g. cross-expert token reduction cannot fuse directly into multi-core GEMM
     parallel_split: str = "m_split"  # "m_split" (row/token partitioned) | "n_split" (output-col partitioned across AICs)
     reduction_kind: str = "elementwise"  # "elementwise" | "head_wise" | "full_row_reduce" | "cross_expert_reduce"
+    bw_efficiency: float = 1.0  # Layout DMA burst efficiency (1.0 for contiguous [E,N,K], <1.0 for strided [E,K,N])
+    extra_overhead_us: float = 0.0  # Fixed non-HBM micro-op overhead (e.g. MoE compact sort/metadata kernel)
     produced_tensors: List[Dict[str, Any]] = field(default_factory=list)
     notes: str = ""
 

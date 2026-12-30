@@ -692,10 +692,33 @@ def build_precision_ring_dag_s2(
     if model.is_moe:
         k_exp = model.num_experts_per_tok
         inter_local = model.moe_intermediate_size // tp
-        e_active = expected_active_experts(
+        e_active_unique = expected_active_experts(
             model.num_experts, k_exp, t_tokens, skew_ratio=model.moe_routing_skew_ratio
         ) / ep
         p_pairs = t_tokens * k_exp
+        e_active_indexed = float(p_pairs) / ep
+        moe_bw_eff = hw.kn_layout_bw_efficiency if precision.moe_layout == "kn" else 1.0
+
+        # L0.2/L1 MoE Dispatch Regime Physics (indexed vs compact):
+        # - `indexed`: zero grouping/scatter overhead, but each of B*K pairs reads weights independently (no dedup).
+        # - `compact`: pays `moe_compact_group_overhead_us` to deduplicate shared experts -> reads only UniqE(B).
+        # - `auto`: selects compact strictly when deduplicated HBM time saved exceeds compact grouping overhead!
+        policy = getattr(precision, "moe_dispatch_policy", "auto")
+        one_expert_w_bytes = 3.0 * h * inter_local * moe_w_b
+        dedup_save_us = (
+            max(0.0, e_active_indexed - e_active_unique)
+            * one_expert_w_bytes
+            / (hw.effective_hbm_bw_gbs * moe_bw_eff * 1e3)
+        )
+        if policy == "indexed":
+            use_compact = False
+        elif policy == "compact":
+            use_compact = True
+        else:  # "auto"
+            use_compact = (t_tokens >= 2) and (
+                phase == "prefill" or dedup_save_us > hw.moe_compact_group_overhead_us
+            )
+        e_active = e_active_unique if use_compact else e_active_indexed
         moe_gemm_split = "m_split" if (p_pairs / max(1.0, e_active)) >= 64.0 else "n_split"
 
         # Parallel Branch B from post_attn_rmsnorm: moe_in_dyn_quant does NOT depend on router_gate/topk!
@@ -763,7 +786,7 @@ def build_precision_ring_dag_s2(
             if precision.moe_act_bits == 8
             else t_tokens * h * bf16_b
         )
-        if t_tokens >= 2:
+        if use_compact:
             grouped_bytes = p_pairs * h * moe_a_b + (p_pairs * 4 if precision.moe_act_bits == 8 else 0)
             n_compact = add_node(
                 name="moe_compact_group",
@@ -781,7 +804,8 @@ def build_precision_ring_dag_s2(
                 k_tile=max(1, tok_per_aiv),
                 sram_tile_bytes=min(p_pairs, 16) * h * moe_a_b,
                 sram_kind="UB",
-                notes="Token-expert deduplication / permutation (#13 CompactGroup in Decode B>=2, Permute in Prefill)",
+                extra_overhead_us=hw.moe_compact_group_overhead_us,
+                notes="Token-expert deduplication / permutation (#13 CompactGroup in Decode, Permute in Prefill)",
             )
             gate_up_in_bytes = grouped_bytes
         else:
@@ -795,6 +819,7 @@ def build_precision_ring_dag_s2(
             is_gemm=True,
             parallel_split=moe_gemm_split,
             reduction_kind="elementwise",
+            bw_efficiency=moe_bw_eff,
             weight_bytes=int(e_active * h * (2 * inter_local) * moe_w_b),
             in_act_bytes=gate_up_in_bytes,
             extra_read_bytes=0 if n_compact is not None else p_pairs * 4,
@@ -804,7 +829,7 @@ def build_precision_ring_dag_s2(
             k_tile=max(4, int(e_active)),
             sram_tile_bytes=128 * 128 * 2 + 16 * 128 * 2,
             sram_kind="L1",
-            notes=f"Active unique experts={e_active:.1f}/{model.num_experts}",
+            notes=f"dispatch={'compact' if use_compact else 'indexed'}, layout={precision.moe_layout}, eff_experts={e_active:.1f}/{model.num_experts}",
         )
         n_deq_gu: Optional[OpNode] = None
         if precision.moe_weight_bits <= 8:
@@ -873,6 +898,7 @@ def build_precision_ring_dag_s2(
             is_gemm=True,
             parallel_split=moe_gemm_split,
             reduction_kind="elementwise",
+            bw_efficiency=moe_bw_eff,
             weight_bytes=int(e_active * inter_local * h * moe_w_b),
             in_act_bytes=down_in_bytes,
             out_act_bytes=p_pairs * h * (4 if precision.moe_weight_bits <= 8 else bf16_b),

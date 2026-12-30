@@ -138,10 +138,17 @@ class SpecializedEngine:
         elif engine_cfg.moe_dispatch_policy == "compact":
             resolved_grouped_min_b = 1
         else:
+            # Under [E,N,K] burst-contiguous layout on 910B2C W8A8 TP=1, Exp A & L0 physics
+            # show indexed_nk beats compact at B=1..2 and compact wins starting at B=3!
+            default_min_b = (
+                (3 if engine_cfg.moe_layout == "nk" else 2)
+                if (engine_cfg.quant == "w8a8" and ctx.world_size == 1)
+                else 6
+            )
             resolved_grouped_min_b = (
                 int(engine_cfg.moe_grouped_min_b)
                 if int(engine_cfg.moe_grouped_min_b) > 0
-                else (2 if (engine_cfg.quant == "w8a8" and ctx.world_size == 1) else 6)
+                else default_min_b
             )
         resolved_moe_layout = engine_cfg.moe_layout
         if resolved_moe_layout == "nk" and ctx.is_npu:
