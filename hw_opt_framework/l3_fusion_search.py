@@ -1,10 +1,10 @@
-"""L3 Periodic Ring DAG Exhaustive Fusion & HBM Traffic/Capacity Searcher."""
+"""L3 Multi-Branch Periodic Ring DAG Order-Ideal Exact Fusion & Latency/HBM Searcher."""
 
 from __future__ import annotations
 
 from collections import deque
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from hw_opt_framework.l0_modeler import compute_op_timing, evaluate_op_node
 from hw_opt_framework.schemas import (
@@ -19,14 +19,62 @@ from hw_opt_framework.schemas import (
 )
 
 
-def segment_periodic_ring(nodes: List[OpNode]) -> List[Tuple[List[int], bool]]:
-    """Split the Periodic Ring DAG (0..N-1 with wrap edge N-1 -> 0) at hard barriers.
+def _iter_outgoing_edges(op: OpNode) -> Iterable[Tuple[int, bool]]:
+    """Yield `(dst_op_id, is_wrap)` edges from `op` using true tensor hyperedges (with legacy fallback)."""
+    if op.produced_tensors:
+        seen: Set[Tuple[int, bool]] = set()
+        for t in op.produced_tensors:
+            for c in t.get("consumers", []):
+                edge = (int(c["dst"]), bool(c.get("wrap", False)))
+                if edge not in seen:
+                    seen.add(edge)
+                    yield edge
+    else:
+        for v in op.successors:
+            yield (int(v), bool(op.is_wrap_edge_out and v == 0))
 
-    Returns a list of `(op_id_chain, crosses_layer_boundary)` tuples:
-      - Each barrier is emitted as a singleton `([barrier_id], False)`.
-      - Non-barrier chains wrap across `Layer[L].Tail -> Layer[L+1].Head` whenever the tail
-        itself is NOT a hard barrier (e.g., TP=1 where `moe_weighted_sum` connects directly
-        to `next_residual_add_1`).
+
+def _unrolled_successors(u_unrolled: int, nodes: List[OpNode]) -> List[int]:
+    """Successors on the 2-layer unrolled Periodic Ring DAG (Layer 0: 0..N-1, Layer 1: N..2N-1)."""
+    n = len(nodes)
+    layer = u_unrolled // n
+    base = u_unrolled % n
+    if layer > 1:
+        return []
+    out: List[int] = []
+    for dst, is_wrap in _iter_outgoing_edges(nodes[base]):
+        if is_wrap:
+            if layer == 0:
+                out.append(n + dst)
+        else:
+            out.append(layer * n + dst)
+    return out
+
+
+def _default_unroll_sub_ids(sub_ids: List[int], nodes: List[OpNode]) -> List[int]:
+    """Map base op IDs onto 2-layer unrolled IDs when explicit segment unrolling is not provided."""
+    n = len(nodes)
+    unrolled: List[int] = []
+    offset = 0
+    for idx, op_id in enumerate(sub_ids):
+        if idx > 0 and offset == 0:
+            prev_id = sub_ids[idx - 1]
+            has_wrap = any(
+                dst == op_id and is_wrap for dst, is_wrap in _iter_outgoing_edges(nodes[prev_id])
+            )
+            if has_wrap or (op_id == 0 and nodes[prev_id].is_wrap_edge_out):
+                offset = n
+        unrolled.append(op_id + offset)
+    return unrolled
+
+
+def segment_periodic_ring(nodes: List[OpNode]) -> List[Tuple[List[int], bool]]:
+    """Split the Periodic Ring DAG (0..N-1 wrapping N-1 -> 0) at hard barriers.
+
+    Returns `(op_id_list, crosses_layer_boundary)` tuples:
+      - Each hard barrier is emitted as a singleton `([barrier_id], False)`.
+      - Barrier-free regions wrap across `Layer[L].Tail -> Layer[L+1].Head` whenever the
+        tail itself is not a hard barrier (e.g. TP=1).
     """
     n = len(nodes)
     barriers = [i for i, op in enumerate(nodes) if op.is_barrier]
@@ -49,53 +97,37 @@ def segment_periodic_ring(nodes: List[OpNode]) -> List[Tuple[List[int], bool]]:
             chain.append(idx)
             idx = (idx + 1) % n
         if chain:
-            # Also detect wrap when chain starts at tail and continues to 0
             if not crossed_wrap and len(chain) >= 2:
                 for p in range(len(chain) - 1):
-                    if nodes[chain[p]].is_wrap_edge_out and chain[p + 1] == 0:
+                    if chain[p + 1] == 0 and any(
+                        is_wrap and dst == 0
+                        for dst, is_wrap in _iter_outgoing_edges(nodes[chain[p]])
+                    ):
                         crossed_wrap = True
                         break
             segments.append((chain, crossed_wrap))
     return segments
 
 
-def is_convex_subgraph(sub_ids: List[int], nodes: List[OpNode]) -> bool:
-    """Verify convexity on the 2-layer unrolled DAG (Layer L: 0..N-1 -> Layer L+1: N..2N-1).
+def is_convex_subgraph(
+    sub_ids: List[int],
+    nodes: List[OpNode],
+    unrolled_ids: Optional[List[int]] = None,
+) -> bool:
+    """Verify convexity on the true multi-branch 2-layer unrolled DAG (Layer L -> Layer L+1).
 
-    Unrolling across 2 layers distinguishes `Layer[L].Tail` from `Layer[L+1].Head`, so a
-    cross-layer boundary fusion (`moe_weighted_sum -> next_residual_add_1 -> ...`) is strictly
-    convex while any genuine skip-connection cycle within a layer is still rejected.
+    Rejects any candidate subgraph S for which a directed path leaves S (`u in S -> v not in S`)
+    and subsequently re-enters S (`... -> w in S`), which would create a cyclic kernel dependency.
     """
     if len(sub_ids) <= 1:
         return True
-    n = len(nodes)
 
-    # Map sub_ids onto unrolled 2-layer indices: after crossing the wrap edge (tail -> 0),
-    # subsequent nodes belong to Layer L+1 (+n offset).
-    unrolled_ids: List[int] = []
-    offset = 0
-    for idx, op_id in enumerate(sub_ids):
-        if idx > 0 and nodes[sub_ids[idx - 1]].is_wrap_edge_out and op_id == 0:
-            offset = n
-        unrolled_ids.append(op_id + offset)
+    u_ids = list(unrolled_ids) if unrolled_ids is not None else _default_unroll_sub_ids(sub_ids, nodes)
+    sub_set = set(u_ids)
 
-    sub_set = set(unrolled_ids)
-
-    def unrolled_successors(u_unrolled: int) -> List[int]:
-        layer = u_unrolled // n
-        base = u_unrolled % n
-        out = []
-        for v in nodes[base].successors:
-            if nodes[base].is_wrap_edge_out and v == 0:
-                if layer == 0:
-                    out.append(n + v)  # Layer L tail -> Layer L+1 head
-            else:
-                out.append(layer * n + v)
-        return out
-
-    external_starts = []
-    for u in unrolled_ids:
-        for v in unrolled_successors(u):
+    external_starts: List[int] = []
+    for u in u_ids:
+        for v in _unrolled_successors(u, nodes):
             if v not in sub_set:
                 external_starts.append(v)
 
@@ -103,13 +135,44 @@ def is_convex_subgraph(sub_ids: List[int], nodes: List[OpNode]) -> bool:
     q = deque(external_starts)
     while q:
         cur = q.popleft()
-        for nxt in unrolled_successors(cur):
+        for nxt in _unrolled_successors(cur, nodes):
             if nxt in sub_set:
                 return False
             if nxt not in visited:
                 visited.add(nxt)
                 q.append(nxt)
     return True
+
+
+def _reachable_within_subset(start_u: int, sub_set: Set[int], nodes: List[OpNode]) -> Set[int]:
+    """Return all nodes inside `sub_set` reachable from `start_u` via directed edges inside `sub_set`."""
+    seen: Set[int] = {start_u}
+    q = deque([start_u])
+    while q:
+        cur = q.popleft()
+        for nxt in _unrolled_successors(cur, nodes):
+            if nxt in sub_set and nxt not in seen:
+                seen.add(nxt)
+                q.append(nxt)
+    return seen
+
+
+def _is_weakly_connected_bitmask(mask: int, undirected_adj: List[int], m: int) -> bool:
+    """Check if non-empty subset `mask` (over 0..m-1) is weakly connected in `undirected_adj`."""
+    if mask == 0 or (mask & (mask - 1)) == 0:
+        return True
+    lsb = mask & -mask
+    start_idx = lsb.bit_length() - 1
+    visited = lsb
+    frontier = lsb
+    while frontier:
+        cur_lsb = frontier & -frontier
+        idx = cur_lsb.bit_length() - 1
+        frontier ^= cur_lsb
+        nbrs = undirected_adj[idx] & mask & ~visited
+        visited |= nbrs
+        frontier |= nbrs
+    return visited == mask
 
 
 def _check_and_cost_subgraph(
@@ -120,10 +183,13 @@ def _check_and_cost_subgraph(
     comm_link: str,
     allow_cv_mix_epilogue: bool = True,
     allow_aiv_prologue_into_gemm: bool = False,
+    unrolled_ids: Optional[List[int]] = None,
 ) -> Optional[FusedSubgraphSpec]:
-    """Prune an illegal fused subgraph under L0.2 SRAM & hardware rules, else compute exact L0 cost."""
+    """Prune illegal fused subgraphs under 910B2C physics & compute exact multi-branch DRAM/latency cost."""
+    n = len(nodes)
     ops = [nodes[i] for i in sub_ids]
     k = len(ops)
+    u_ids = list(unrolled_ids) if unrolled_ids is not None else _default_unroll_sub_ids(sub_ids, nodes)
 
     # Singleton is always legal
     if k == 1:
@@ -150,95 +216,158 @@ def _check_and_cost_subgraph(
             t_cube_us=round(float(ev["t_cube_us"]), 3),
             t_vec_us=round(float(ev["t_vec_us"]), 3),
             dominant_bound=str(ev["dominant_bound"]),
+            t_launch_us=hw.kernel_launch_overhead_us,
+            cv_mix_sync_us=0.0,
+            l2_handoff_bytes=0,
         )
 
     # Hard barrier cannot be merged
     if any(op.is_barrier for op in ops):
         return None
 
-    # Convexity check
-    if not is_convex_subgraph(sub_ids, nodes):
+    # True 2-layer unrolled DAG convexity check
+    if not is_convex_subgraph(sub_ids, nodes, unrolled_ids=u_ids):
         return None
 
-    # Physical GEMM & AIC/AIV rules
+    sub_set = set(u_ids)
+    l1_cap = int(hw.sram_usable_fraction * hw.l1_bytes)
+    ub_cap = int(hw.sram_usable_fraction * hw.ub_bytes)
+
+    # Physical GEMM, Parallel Split (M-split vs N-split), & Disaggregated AIC/AIV rules
     gemm_positions = [idx for idx, op in enumerate(ops) if op.is_gemm]
     if len(gemm_positions) >= 2:
-        # Persistent multi-GEMM mega-kernel allowed ONLY if combined weights fit in L1/SRAM
+        # Persistent multi-GEMM mega-kernel allowed ONLY if combined weights fit in L1
         total_w = sum(op.weight_bytes for op in ops)
-        if total_w > int(hw.sram_usable_fraction * hw.l1_bytes):
+        if total_w > l1_cap:
             return None
 
     if len(gemm_positions) == 1:
         gpos = gemm_positions[0]
+        g_op = ops[gpos]
+        g_u = u_ids[gpos]
         if not allow_cv_mix_epilogue:
             return None
-        # Prologue AIV before GEMM (e.g. RMSNorm/DynQuant -> QKV) requires full-row sync across N-tiles
-        if gpos > 0 and not allow_aiv_prologue_into_gemm:
-            return None
-        # Epilogue ops that require cross-expert reduction across AIC cores cannot fuse into GEMM directly
-        if any(ops[idx].blocks_upstream_gemm_fuse for idx in range(gpos + 1, k)):
-            return None
 
-    # Determine hardware unit & two-level SRAM capacity check (L0.2: DRAM <-> UB / L1)
+        # Partition other nodes in S relative to the GEMM node on the true DAG
+        gemm_descendants = _reachable_within_subset(g_u, sub_set, nodes) - {g_u}
+        non_descendants = sub_set - gemm_descendants - {g_u}
+        if non_descendants:
+            # Prologue AIV or sibling branch bundled with GEMM: requires M-split + explicit prologue allowance
+            if not allow_aiv_prologue_into_gemm or g_op.parallel_split == "n_split":
+                return None
+
+        for idx, op in enumerate(ops):
+            if u_ids[idx] not in gemm_descendants:
+                continue
+            # Cross-expert token reduction cannot fuse into multi-core GEMM
+            if op.blocks_upstream_gemm_fuse or op.reduction_kind == "cross_expert_reduce":
+                return None
+            # CRITICAL 910B2C RULE: An N-split GEMM partitions output columns across 24 AIC cores;
+            # no core owns a full row [1, N], so a full-row reduction (RMSNorm / Per-Token amax DynQuant)
+            # cannot execute as a tile-pipelined epilogue without a global GM barrier!
+            if g_op.parallel_split == "n_split" and op.reduction_kind == "full_row_reduce":
+                return None
+
+    # Exact Multi-Consumer Tensor Hyperedge DRAM & L2 Handoff Accounting
     has_aic = any(op.unit in ("AIC", "CV_MIX") for op in ops)
     has_aiv = any(op.unit in ("AIV", "CV_MIX") for op in ops)
-    if has_aic and has_aiv:
-        unit = "CV_MIX"
-        sram_kind = "L1"
-        l1_cap = int(hw.sram_usable_fraction * hw.l1_bytes)
-        ub_cap = int(hw.sram_usable_fraction * hw.ub_bytes)
-        aiv_ops = [op for op in ops if op.unit == "AIV"]
-        aic_ops = [op for op in ops if op.unit == "AIC"]
-        n_buf = 2
-        # Check BOTH L1 working set (AIC + handoff) AND UB working set (AIV epilogue)
-        aic_tile = max(op.sram_tile_bytes for op in aic_ops)
-        aiv_tile = max(op.sram_tile_bytes for op in aiv_ops) + 4096 * max(0, len(aiv_ops) - 1)
-        if n_buf * aic_tile > l1_cap or n_buf * aiv_tile > ub_cap:
-            return None
-        working_set = n_buf * (aic_tile + aiv_tile)
-    elif has_aic:
-        unit = "AIC"
-        sram_kind = "L1"
-        n_buf = 2
-        working_set = n_buf * max(op.sram_tile_bytes for op in ops)
-        if working_set > int(hw.sram_usable_fraction * hw.l1_bytes):
-            return None
-    else:
-        unit = "AIV"
-        sram_kind = "UB"
-        n_buf = 2
-        # Pure AIV chain reuses ping-pong tile buffer plus small extra register/UB pressure per stage
-        base_tile = max(op.sram_tile_bytes for op in ops)
-        extra_stage_pressure = int(0.15 * base_tile * (k - 1))
-        working_set = n_buf * (base_tile + extra_stage_pressure)
-        if working_set > int(hw.sram_usable_fraction * hw.ub_bytes):
-            return None
+    has_produced_meta = all(bool(op.produced_tensors) for op in ops[:-1])
 
-    # Compute exact DRAM traffic before vs after fusion
     dram_unfused = sum(
         op.weight_bytes + op.in_act_bytes + op.out_act_bytes + op.extra_read_bytes for op in ops
     )
     dram_saved = 0
-    for idx in range(k - 1):
-        u_op = ops[idx]
-        v_op = ops[idx + 1]
-        handoff = min(u_op.out_act_bytes, v_op.in_act_bytes)
-        if u_op.keep_out_in_dram:
-            # Output still written once to DRAM for skip connection; eliminates consumer's DRAM read!
-            dram_saved += handoff
-        else:
-            # Eliminates BOTH producer DRAM write AND consumer DRAM read!
-            dram_saved += 2 * handoff
+    internal_reads_eliminated = 0
+    boundary_out_bytes = 0
+    l2_handoff_bytes = 0
+    num_internal_forks = 0
+
+    if any(bool(op.produced_tensors) for op in ops):
+        for idx, op in enumerate(ops):
+            u_u = u_ids[idx]
+            u_layer = u_u // n
+            for t in op.produced_tensors:
+                b_t = int(t["bytes"])
+                persisted = bool(t.get("persisted", False))
+                mapped_cons: List[int] = []
+                for c in t.get("consumers", []):
+                    dst = int(c["dst"])
+                    is_wrap = bool(c.get("wrap", False))
+                    if is_wrap:
+                        v_u = (n + dst) if u_layer == 0 else (2 * n + dst)
+                    else:
+                        v_u = u_layer * n + dst
+                    mapped_cons.append(v_u)
+
+                in_cons = [v for v in mapped_cons if v in sub_set]
+                out_cons = [v for v in mapped_cons if v not in sub_set]
+
+                reads_saved = len(in_cons) * b_t
+                write_saved = b_t if (len(out_cons) == 0 and not persisted and len(in_cons) > 0) else 0
+                internal_reads_eliminated += reads_saved
+                dram_saved += reads_saved + write_saved
+
+                if len(out_cons) > 0 or persisted:
+                    boundary_out_bytes += b_t
+                if len(in_cons) >= 2:
+                    num_internal_forks += 1
+                if has_aic and has_aiv and op.unit in ("AIC", "CV_MIX"):
+                    if any(nodes[v % n].unit in ("AIV", "CV_MIX") for v in in_cons):
+                        l2_handoff_bytes += b_t
+    elif not has_produced_meta:
+        # Legacy fallback for synthetic sequential OpNodes without `produced_tensors`
+        for idx in range(k - 1):
+            u_op = ops[idx]
+            v_op = ops[idx + 1]
+            handoff = min(u_op.out_act_bytes, v_op.in_act_bytes)
+            if u_op.keep_out_in_dram:
+                dram_saved += handoff
+                internal_reads_eliminated += handoff
+                boundary_out_bytes += u_op.out_act_bytes
+            else:
+                dram_saved += 2 * handoff
+                internal_reads_eliminated += handoff
+            if has_aic and has_aiv and u_op.unit == "AIC" and v_op.unit == "AIV":
+                l2_handoff_bytes += handoff
+        boundary_out_bytes += ops[-1].out_act_bytes
+
+    # Physical Two-Level SRAM + 910B2C Disaggregated L2 Workspace Feasibility Check
+    n_buf = 2
+    if has_aic and has_aiv:
+        unit = "CV_MIX"
+        sram_kind = "L1+UB_via_L2"
+        aiv_ops = [op for op in ops if op.unit in ("AIV", "CV_MIX")]
+        aic_ops = [op for op in ops if op.unit in ("AIC", "CV_MIX")]
+        aic_ws = n_buf * max(op.sram_tile_bytes for op in aic_ops)
+        aiv_hoisted_w = sum(op.weight_bytes for op in aiv_ops if 0 < op.weight_bytes <= 16 * 1024)
+        aiv_ws = n_buf * max(op.sram_tile_bytes for op in aiv_ops) + aiv_hoisted_w + 4096 * num_internal_forks
+        if aic_ws > l1_cap or aiv_ws > ub_cap or l2_handoff_bytes > int(0.5 * hw.l2_bytes):
+            return None
+        working_set = aic_ws + aiv_ws
+    elif has_aic:
+        unit = "AIC"
+        sram_kind = "L1"
+        working_set = n_buf * max(op.sram_tile_bytes for op in ops)
+        if working_set > l1_cap:
+            return None
+    else:
+        unit = "AIV"
+        sram_kind = "UB"
+        io_tile = max(op.sram_tile_bytes for op in ops)
+        hoisted_w = sum(op.weight_bytes for op in ops if 0 < op.weight_bytes <= 16 * 1024)
+        working_set = n_buf * io_tile + hoisted_w + 4096 * num_internal_forks
+        if working_set > ub_cap:
+            return None
 
     dram_fused = max(0, dram_unfused - dram_saved)
 
-    # Peak activation memory before vs after fusion
+    # Exact peak boundary activation bytes before vs after fusion
     peak_act_unfused = max(op.in_act_bytes + op.out_act_bytes for op in ops)
-    # Boundary tensors + any internal skip-connection outputs that stay live in DRAM
-    kept_internal = sum(op.out_act_bytes for op in ops[:-1] if op.keep_out_in_dram)
-    peak_act_fused = ops[0].in_act_bytes + ops[-1].out_act_bytes + kept_internal
+    total_act_reads_unfused = sum(op.in_act_bytes + op.extra_read_bytes for op in ops)
+    boundary_in_bytes = max(0, total_act_reads_unfused - internal_reads_eliminated)
+    peak_act_fused = boundary_in_bytes + boundary_out_bytes
 
-    # Unified L0.1 3-stage intra-op tile pipeline timing for the fused kernel
+    # Unified L0.1 3-stage tile pipeline timing + 910B2C disaggregated CV_MIX L2/FFTS+ cost
     total_cube_flops = sum(op.cube_flops for op in ops)
     total_vec_flops = sum(op.vec_flops for op in ops)
     k_tile = max(op.k_tile for op in ops)
@@ -255,9 +384,15 @@ def _check_and_cost_subgraph(
         vec_dtype=vec_dtype,
     )
 
-    crosses_layer = any(
-        nodes[sub_ids[idx]].is_wrap_edge_out and sub_ids[idx + 1] == 0 for idx in range(k - 1)
-    )
+    cv_mix_sync_us = 0.0
+    if unit == "CV_MIX":
+        # Ascend 910B2C (`dav_c220`): AIC Fixpipe writes to GM/L2 workspace, syncs via FFTS+ flag, AIV reads into UB
+        l2_bw_bytes_per_us = max(1.0, hw.l2_bw_gbs * 1e3)
+        cv_mix_sync_us = hw.cv_mix_ffts_sync_us + (2.0 * l2_handoff_bytes / l2_bw_bytes_per_us)
+        t_op += cv_mix_sync_us
+
+    u_layers = {u // n for u in u_ids}
+    crosses_layer = len(u_layers) > 1
 
     return FusedSubgraphSpec(
         group_id=-1,
@@ -278,7 +413,22 @@ def _check_and_cost_subgraph(
         t_cube_us=round(t_cube, 3),
         t_vec_us=round(t_vec, 3),
         dominant_bound=bound,
+        t_launch_us=hw.kernel_launch_overhead_us,
+        cv_mix_sync_us=round(cv_mix_sync_us, 3),
+        l2_handoff_bytes=l2_handoff_bytes,
     )
+
+
+def _unroll_segment_chain(chain: List[int], nodes: List[OpNode]) -> List[int]:
+    """Assign 2-layer unrolled IDs (`0..N-1` pre-wrap, `N..2N-1` post-wrap) across one ring segment."""
+    n = len(nodes)
+    u_chain: List[int] = []
+    offset = 0
+    for idx, op_id in enumerate(chain):
+        if idx > 0 and op_id == 0:
+            offset = n
+        u_chain.append(op_id + offset)
+    return u_chain
 
 
 def search_periodic_ring_fusion(
@@ -291,12 +441,15 @@ def search_periodic_ring_fusion(
     allow_cv_mix_epilogue: bool = True,
     allow_aiv_prologue_into_gemm: bool = False,
 ) -> Dict[str, object]:
-    """L3 exact DP solver over the Periodic Ring DAG.
+    """L3 exact Order-Ideal DP solver over the Multi-Branch Periodic Ring DAG.
 
-    Enumerates all SRAM/convexity-legal candidate subgraphs inside each barrier-separated
-    segment (including the Layer[L].Tail -> Layer[L+1].Head cross-layer wrap segment), then
-    runs exact Dynamic Programming to find the globally optimal partition minimizing:
-        (total DRAM bytes, total L0.1 fused latency T_op, number of kernel launches).
+    Enumerates all topological order ideals inside each barrier-separated DAG segment (including
+    branching Q/K/V, parallel `post_attn_rmsnorm -> {moe_in_dyn_quant, router_gate}`, and the
+    `Layer[L].Tail -> Layer[L+1].Head` wrap region), evaluates connected convex candidate subgraphs,
+    and runs exact Dynamic Programming minimizing:
+        1) Total predicted latency: sum(T_op + T_launch)
+        2) Total fused DRAM traffic: sum(Q_DRAM_fused)
+        3) Number of kernel launches
     """
     segments = segment_periodic_ring(nodes)
     total_raw_candidates = 0
@@ -306,58 +459,112 @@ def search_periodic_ring_fusion(
 
     for seg_idx, (chain, seg_crosses_wrap) in enumerate(segments):
         m = len(chain)
-        legal_map: Dict[Tuple[int, int], FusedSubgraphSpec] = {}
-        seg_raw = 0
+        u_chain = _unroll_segment_chain(chain, nodes)
+        u_to_pos = {u_id: pos for pos, u_id in enumerate(u_chain)}
 
-        for i in range(m):
-            for j in range(i, min(m, i + max_group_len)):
-                seg_raw += 1
-                sub_ids = chain[i : j + 1]
-                cand = _check_and_cost_subgraph(
-                    sub_ids=sub_ids,
-                    nodes=nodes,
-                    hw=hw,
-                    tp=tp,
-                    comm_link=comm_link,
-                    allow_cv_mix_epilogue=allow_cv_mix_epilogue,
-                    allow_aiv_prologue_into_gemm=allow_aiv_prologue_into_gemm,
-                )
-                if cand is not None:
-                    legal_map[(i, j)] = cand
+        # Build local DAG predecessor & undirected adjacency bitmasks for 0..m-1
+        preds_mask = [0] * m
+        undir_adj = [0] * m
+        for p, u_src in enumerate(u_chain):
+            for u_dst in _unrolled_successors(u_src, nodes):
+                q = u_to_pos.get(u_dst)
+                if q is not None and q != p:
+                    preds_mask[q] |= 1 << p
+                    undir_adj[p] |= 1 << q
+                    undir_adj[q] |= 1 << p
 
+        # BFS over the lattice of topological Order Ideals (downsets) of the segment DAG
+        full_mask = (1 << m) - 1
+        ideals: List[int] = [0]
+        seen_ideals: Set[int] = {0}
+        q_ideals = deque([0])
+        while q_ideals:
+            cur_mask = q_ideals.popleft()
+            rem = full_mask ^ cur_mask
+            while rem:
+                lsb = rem & -rem
+                p = lsb.bit_length() - 1
+                rem ^= lsb
+                if (preds_mask[p] & ~cur_mask) == 0:
+                    nxt_mask = cur_mask | lsb
+                    if nxt_mask not in seen_ideals:
+                        seen_ideals.add(nxt_mask)
+                        ideals.append(nxt_mask)
+                        q_ideals.append(nxt_mask)
+
+        ideals_by_size: Dict[int, List[int]] = {}
+        for im in ideals:
+            ideals_by_size.setdefault(im.bit_count(), []).append(im)
+
+        # Evaluate every weakly-connected convex difference S = ideal_b \ ideal_a of size 1..max_group_len
+        cand_cache: Dict[int, Optional[FusedSubgraphSpec]] = {}
+        transitions: Dict[int, List[Tuple[int, FusedSubgraphSpec]]] = {im: [] for im in ideals}
+
+        for sz_a in range(m):
+            for ideal_a in ideals_by_size.get(sz_a, []):
+                for sz_b in range(sz_a + 1, min(m, sz_a + max_group_len) + 1):
+                    for ideal_b in ideals_by_size.get(sz_b, []):
+                        if (ideal_a & ideal_b) != ideal_a:
+                            continue
+                        s_mask = ideal_b ^ ideal_a
+                        if not _is_weakly_connected_bitmask(s_mask, undir_adj, m):
+                            continue
+                        if s_mask not in cand_cache:
+                            positions = [p for p in range(m) if (s_mask >> p) & 1]
+                            sub_ids = [chain[p] for p in positions]
+                            sub_u_ids = [u_chain[p] for p in positions]
+                            cand_cache[s_mask] = _check_and_cost_subgraph(
+                                sub_ids=sub_ids,
+                                nodes=nodes,
+                                hw=hw,
+                                tp=tp,
+                                comm_link=comm_link,
+                                allow_cv_mix_epilogue=allow_cv_mix_epilogue,
+                                allow_aiv_prologue_into_gemm=allow_aiv_prologue_into_gemm,
+                                unrolled_ids=sub_u_ids,
+                            )
+                        cand = cand_cache[s_mask]
+                        if cand is not None:
+                            transitions[ideal_a].append((ideal_b, cand))
+
+        seg_raw = len(cand_cache)
+        seg_legal = sum(1 for c in cand_cache.values() if c is not None)
         total_raw_candidates += seg_raw
-        total_legal_candidates += len(legal_map)
+        total_legal_candidates += seg_legal
 
-        # Exact DP over chain[0..m-1]
-        # Objective tuple (lexicographic): (dram_bytes, t_op_us, num_kernels)
-        inf_cost = (10**30, 1e30, 10**9)
-        dp_cost: List[Tuple[int, float, int]] = [inf_cost] * (m + 1)
-        dp_prev: List[Optional[Tuple[int, FusedSubgraphSpec]]] = [None] * (m + 1)
-        dp_cost[0] = (0, 0.0, 0)
+        # Exact Latency-First DP over the Order-Ideal DAG:
+        # Primary objective: predicted execution + dispatch latency `sum(t_op_us + t_launch_us)`
+        # Tie-breakers     : `(dram_bytes_fused, num_kernels)`
+        inf_cost = (1e30, 10**30, 10**9)
+        dp_cost: Dict[int, Tuple[float, int, int]] = {im: inf_cost for im in ideals}
+        dp_prev: Dict[int, Optional[Tuple[int, FusedSubgraphSpec]]] = {im: None for im in ideals}
+        dp_cost[0] = (0.0, 0, 0)
 
-        for j in range(1, m + 1):
-            for i in range(max(0, j - max_group_len), j):
-                cand = legal_map.get((i, j - 1))
-                if cand is None or dp_cost[i] == inf_cost:
+        for sz_a in range(m):
+            for ideal_a in ideals_by_size.get(sz_a, []):
+                base_c = dp_cost[ideal_a]
+                if base_c == inf_cost:
                     continue
-                new_cost = (
-                    dp_cost[i][0] + cand.dram_bytes_fused,
-                    round(dp_cost[i][1] + cand.t_op_us, 6),
-                    dp_cost[i][2] + 1,
-                )
-                if new_cost < dp_cost[j]:
-                    dp_cost[j] = new_cost
-                    dp_prev[j] = (i, cand)
+                for ideal_b, cand in transitions[ideal_a]:
+                    step_lat_us = cand.t_op_us + cand.t_launch_us
+                    new_cost = (
+                        round(base_c[0] + step_lat_us, 4),
+                        base_c[1] + cand.dram_bytes_fused,
+                        base_c[2] + 1,
+                    )
+                    if new_cost < dp_cost[ideal_b]:
+                        dp_cost[ideal_b] = new_cost
+                        dp_prev[ideal_b] = (ideal_a, cand)
 
-        # Reconstruct optimal partition for this segment
+        # Reconstruct optimal topological partition for this segment
         seg_groups: List[FusedSubgraphSpec] = []
-        cur = m
-        while cur > 0:
-            prev_entry = dp_prev[cur]
-            assert prev_entry is not None, f"DP failed to cover segment {seg_idx} at pos {cur}"
-            prev_i, grp = prev_entry
+        cur_mask = full_mask
+        while cur_mask != 0:
+            prev_entry = dp_prev[cur_mask]
+            assert prev_entry is not None, f"Order-Ideal DP failed to cover segment {seg_idx} at mask {cur_mask}"
+            prev_mask, grp = prev_entry
             seg_groups.append(grp)
-            cur = prev_i
+            cur_mask = prev_mask
         seg_groups.reverse()
 
         for g in seg_groups:
@@ -368,10 +575,11 @@ def search_periodic_ring_fusion(
             {
                 "segment_id": seg_idx,
                 "length": m,
+                "num_order_ideals": len(ideals),
                 "crosses_layer_boundary": seg_crosses_wrap,
                 "op_names": [nodes[i].name for i in chain],
                 "raw_subgraphs": seg_raw,
-                "legal_pruned_subgraphs": len(legal_map),
+                "legal_pruned_subgraphs": seg_legal,
                 "selected_groups": [g.op_names for g in seg_groups],
             }
         )
@@ -380,7 +588,7 @@ def search_periodic_ring_fusion(
     layer_dram_unfused = sum(g.dram_bytes_unfused for g in optimal_groups)
     layer_dram_fused = sum(g.dram_bytes_fused for g in optimal_groups)
     layer_dram_saved = layer_dram_unfused - layer_dram_fused
-    dram_reduction_pct = (100.0 * layer_dram_saved / max(1, layer_dram_unfused))
+    dram_reduction_pct = 100.0 * layer_dram_saved / max(1, layer_dram_unfused)
     layer_weight_bytes = sum(op.weight_bytes for op in nodes)
     layer_act_dram_unfused = max(1, layer_dram_unfused - layer_weight_bytes)
     act_dram_reduction_pct = 100.0 * layer_dram_saved / layer_act_dram_unfused
@@ -388,7 +596,9 @@ def search_periodic_ring_fusion(
     layer_t_unfused_us = sum(
         float(evaluate_op_node(op, hw, tp=tp, comm_link=comm_link)["t_op_us"]) for op in nodes
     )
+    layer_t_unfused_with_launch_us = layer_t_unfused_us + len(nodes) * hw.kernel_launch_overhead_us
     layer_t_fused_serial_us = sum(g.t_op_us for g in optimal_groups)
+    layer_t_fused_with_launch_us = sum(g.t_op_us + g.t_launch_us for g in optimal_groups)
     layer_t_comm_us = sum(g.t_op_us for g in optimal_groups if g.unit == "COMM")
     layer_t_fused_pipe_us = (
         max(
@@ -406,8 +616,9 @@ def search_periodic_ring_fusion(
     multi_op_fusions = [g.op_names for g in optimal_groups if len(g.op_ids) > 1]
 
     return {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "node": "S3",
+        "dp_objective": "latency_first_(t_op_plus_launch_us, dram_bytes_fused, num_kernels)",
         "search_stats": {
             "num_segments": len(segments),
             "raw_candidate_subgraphs": total_raw_candidates,
@@ -436,11 +647,19 @@ def search_periodic_ring_fusion(
                 100.0 * (peak_act_unfused - peak_act_fused) / max(1, peak_act_unfused), 2
             ),
             "layer_t_unfused_us": round(layer_t_unfused_us, 2),
+            "layer_t_unfused_with_launch_us": round(layer_t_unfused_with_launch_us, 2),
             "layer_t_fused_serial_us": round(layer_t_fused_serial_us, 2),
+            "layer_t_fused_with_launch_us": round(layer_t_fused_with_launch_us, 2),
             "layer_t_fused_pipe_us": round(layer_t_fused_pipe_us, 2),
             "full_model_t_unfused_ms": round((layer_t_unfused_us * num_layers) / 1e3, 3),
+            "full_model_t_unfused_with_launch_ms": round(
+                (layer_t_unfused_with_launch_us * num_layers) / 1e3, 3
+            ),
             "full_model_t_fused_serial_ms": round(
                 (layer_t_fused_serial_us * num_layers) / 1e3, 3
+            ),
+            "full_model_t_fused_with_launch_ms": round(
+                (layer_t_fused_with_launch_us * num_layers) / 1e3, 3
             ),
             "full_model_t_fused_pipe_ms": round((layer_t_fused_pipe_us * num_layers) / 1e3, 3),
         },

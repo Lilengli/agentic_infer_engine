@@ -39,7 +39,11 @@ class HardwareSpec:
     ub_bytes: int = 192 * 1024
     l1_bytes: int = 512 * 1024
     l2_bytes: int = 192 * 1024 * 1024
+    l2_bw_gbs: float = 4000.0
     sram_usable_fraction: float = 0.85
+    # Ascend 910B2C Stars task dispatch & disaggregated AIC<->AIV FFTS+ sync overheads
+    kernel_launch_overhead_us: float = 1.2
+    cv_mix_ffts_sync_us: float = 1.5
     # Runtime ceilings (L0.5)
     max_static_graphs: int = 7
     hccl_default_base_port: int = 60000
@@ -171,8 +175,11 @@ class OpNode:
     successors: List[int] = field(default_factory=list)
     is_wrap_edge_out: bool = False
     is_gemm: bool = False
-    keep_out_in_dram: bool = False  # e.g. residual skip connection must still be written once to DRAM
+    keep_out_in_dram: bool = False  # e.g. multi-consumer / skip connection output live outside single consumer
     blocks_upstream_gemm_fuse: bool = False  # e.g. cross-expert token reduction cannot fuse directly into multi-core GEMM
+    parallel_split: str = "m_split"  # "m_split" (row/token partitioned) | "n_split" (output-col partitioned across AICs)
+    reduction_kind: str = "elementwise"  # "elementwise" | "head_wise" | "full_row_reduce" | "cross_expert_reduce"
+    produced_tensors: List[Dict[str, Any]] = field(default_factory=list)
     notes: str = ""
 
 
@@ -198,6 +205,9 @@ class FusedSubgraphSpec:
     t_cube_us: float
     t_vec_us: float
     dominant_bound: str
+    t_launch_us: float = 0.0
+    cv_mix_sync_us: float = 0.0
+    l2_handoff_bytes: int = 0
 
 
 @dataclass

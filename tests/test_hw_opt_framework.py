@@ -20,11 +20,17 @@ from hw_opt_framework.l0_modeler import (
 )
 from hw_opt_framework.l1_l5_planner import (
     PRECISION_PRESETS,
+    build_precision_ring_dag_s2,
     check_vendor_quant_shape_cliffs,
     plan_parallelism_s1,
     run_s1_s2_planning,
 )
-from hw_opt_framework.l3_fusion_search import run_l3_search
+from hw_opt_framework.l3_fusion_search import (
+    _check_and_cost_subgraph,
+    is_convex_subgraph,
+    run_l3_search,
+    search_periodic_ring_fusion,
+)
 from hw_opt_framework.l4_bucketing import (
     build_scenario_distribution,
     run_l4_planning,
@@ -162,6 +168,104 @@ class TestS1S2S3S4Pipeline(unittest.TestCase):
             self.assertGreater(res_bf16["metrics"]["layer_dram_saved_bytes"], 0)
             self.assertTrue(validate_gate(d_bf16, "G1").passed)
             self.assertTrue(validate_gate(d_bf16, "G2").passed)
+
+    def test_l3_true_dag_convexity_nsplit_pruning_and_latency_first_dp(self):
+        hw = HardwareSpec()
+        model = MODEL_PRESETS["qwen3-30b-a3b"]
+        topo = parse_npu_smi_topo(TOPO_PRESET_TEXTS["910b2c_1card"])
+        prec = PrecisionSpec(
+            name="w8a8",
+            attn_weight_bits=8,
+            attn_act_bits=8,
+            moe_weight_bits=8,
+            moe_act_bits=8,
+            lm_head_bits=8,
+        )
+        par = plan_parallelism_s1(hw, topo, model, prec, force_dp=1, force_tp=1)
+        nodes_b1, _ = build_precision_ring_dag_s2(
+            model, prec, par, hw, batch_local=1, seq_len=1088, phase="decode"
+        )
+        idx = {n.name: n.op_id for n in nodes_b1}
+
+        # 1) True multi-branch DAG convexity: non-convex bypass shortcuts MUST be rejected!
+        self.assertFalse(is_convex_subgraph([idx["qk_norm"], idx["kv_scatter"]], nodes_b1))
+        self.assertFalse(is_convex_subgraph([idx["qkv_dequant"], idx["kv_scatter"]], nodes_b1))
+        self.assertFalse(is_convex_subgraph([idx["residual_add_1"], idx["residual_add_2"]], nodes_b1))
+        # While valid branched subgraphs (#18 QKV+QKNorm+RoPE+KVScatter, #19 ODeq+Add2+PostNorm+MoeQuant) pass:
+        self.assertTrue(
+            is_convex_subgraph(
+                [idx["qkv_dequant"], idx["qk_norm"], idx["rope"], idx["kv_scatter"]], nodes_b1
+            )
+        )
+        self.assertTrue(
+            is_convex_subgraph(
+                [
+                    idx["o_dequant"],
+                    idx["residual_add_2"],
+                    idx["post_attn_rmsnorm"],
+                    idx["moe_in_dyn_quant"],
+                ],
+                nodes_b1,
+            )
+        )
+
+        # 2) 910B2C N-split GEMM -> full-row reduction (RMSNorm / Per-Token DynQuant) MUST be pruned!
+        bad_o_norm = _check_and_cost_subgraph(
+            [idx["o_proj"], idx["o_dequant"], idx["residual_add_2"], idx["post_attn_rmsnorm"]],
+            nodes_b1,
+            hw,
+            tp=1,
+            comm_link="X",
+            allow_cv_mix_epilogue=True,
+        )
+        self.assertIsNone(bad_o_norm)
+        bad_gu_quant = _check_and_cost_subgraph(
+            [
+                idx["moe_gate_up_proj"],
+                idx["moe_dequant_gate_up"],
+                idx["moe_swiglu"],
+                idx["moe_mid_dyn_quant"],
+            ],
+            nodes_b1,
+            hw,
+            tp=1,
+            comm_link="X",
+            allow_cv_mix_epilogue=True,
+        )
+        self.assertIsNone(bad_gu_quant)
+
+        # Whereas N-split GEMM -> head-wise epilogue (QKV + #18) IS physically legal via L2 workspace:
+        legal_qkv_cv = _check_and_cost_subgraph(
+            [idx["qkv_proj"], idx["qkv_dequant"], idx["qk_norm"], idx["rope"], idx["kv_scatter"]],
+            nodes_b1,
+            hw,
+            tp=1,
+            comm_link="X",
+            allow_cv_mix_epilogue=True,
+        )
+        self.assertIsNotNone(legal_qkv_cv)
+        self.assertEqual(legal_qkv_cv.sram_kind, "L1+UB_via_L2")
+        self.assertGreater(legal_qkv_cv.cv_mix_sync_us, 0.0)
+
+        # 3) Latency-first Order-Ideal DP at B=1 discovers dual-output #19 AND rejects tiny-byte CV_MIX
+        # because 910B2C FFTS+ L2 sync (1.5us) > 1.2us launch + 40KiB HBM saved, while adopting CV_MIX at B=32!
+        res_b1 = search_periodic_ring_fusion(nodes_b1, hw, tp=1, allow_cv_mix_epilogue=True)
+        multi_b1 = res_b1["search_stats"]["multi_op_fusions"]
+        self.assertIn(
+            ["o_dequant", "residual_add_2", "post_attn_rmsnorm", "moe_in_dyn_quant"],
+            multi_b1,
+        )
+        self.assertFalse(
+            any(g["unit"] == "CV_MIX" for g in res_b1["selected_fused_subgraphs"])
+        )
+
+        nodes_b32, _ = build_precision_ring_dag_s2(
+            model, prec, par, hw, batch_local=32, seq_len=1088, phase="decode"
+        )
+        res_b32 = search_periodic_ring_fusion(nodes_b32, hw, tp=1, allow_cv_mix_epilogue=True)
+        self.assertTrue(
+            any(g["unit"] == "CV_MIX" for g in res_b32["selected_fused_subgraphs"])
+        )
 
     def test_l4_2_varlen_regret_and_joint_dp_buckets(self):
         with tempfile.TemporaryDirectory() as tmp:
