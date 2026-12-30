@@ -36,6 +36,7 @@ from musmith_npu.dist_utils import DistContext, all_reduce_sum, synchronize
 from musmith_npu.kernels import get_kernel, load_custom_kernels
 from musmith_npu.model import Qwen3MoEModel
 from musmith_npu.moe import dynamic_quant_per_token
+from musmith_npu.plan_dispatch import DispatchAuditLog, ExecutionPlan, load_execution_plan
 from musmith_npu.weights import load_qwen3_moe_weights
 
 from .bucket_planner import (
@@ -585,6 +586,8 @@ def _forward_moe_regime2(
     crossover_t: int,
     grouped_min_t: int = 5,
     grouped_max_t: int = 64,
+    dispatch_policy: str = "auto",
+    audit_log: Optional[DispatchAuditLog] = None,
 ) -> torch.Tensor:
     """3-Tier Roofline-Specialized MoE Dispatcher (supports both W8A8 & Lossless BF16 across TP=1/2/4):
 
@@ -611,15 +614,44 @@ def _forward_moe_regime2(
                 and get_kernel("fused_dequant_swiglu_dyn_quant") is not None
                 and get_kernel("fused_dequant_weighted_sum") is not None
             )
-            if has_grouped and grouped_min_t <= num_tokens <= grouped_max_t:
+            want_compact = (dispatch_policy == "compact") or (
+                dispatch_policy == "auto" and grouped_min_t <= num_tokens <= grouped_max_t
+            )
+            want_indexed = (dispatch_policy == "indexed") or (
+                dispatch_policy == "auto" and num_tokens <= crossover_t
+            )
+            if dispatch_policy == "cann":
+                if _HAS_FUSED_MOE_PERMUTE and x_2d.dtype == torch.bfloat16:
+                    if audit_log is not None:
+                        audit_log.record_kernel("moe_cann_fused_w8a8")
+                    out = _forward_prefill_fused_gmm_w8a8(moe, x_2d, topk_weights, topk_indices)
+                else:
+                    if audit_log is not None:
+                        audit_log.record_kernel("moe_cann_gmm_w8a8")
+                    out = moe._forward_cube_gmm_w8a8(x_2d, topk_weights, topk_indices)
+            elif want_compact and has_grouped:
+                if audit_log is not None:
+                    audit_log.record_kernel("moe_compact_w8a8")
                 out = _forward_compact_grouped_moe_w8a8(moe, x_2d, topk_weights, topk_indices)
-            elif has_gemv and num_tokens <= crossover_t:
+            elif want_indexed and has_gemv:
+                if want_compact and not has_grouped and audit_log is not None:
+                    audit_log.record_fallback("moe_compact_w8a8->indexed: compact kernels unavailable")
+                if audit_log is not None:
+                    audit_log.record_kernel("moe_indexed_w8a8")
                 out = moe._forward_indexed_cube_decode_w8a8(x_2d, topk_weights, topk_indices)
             elif _HAS_FUSED_MOE_PERMUTE and x_2d.dtype == torch.bfloat16:
+                if (want_compact or want_indexed) and audit_log is not None:
+                    audit_log.record_fallback(f"moe_{dispatch_policy}->cann_fused: custom kernels unavailable")
+                if audit_log is not None:
+                    audit_log.record_kernel("moe_cann_fused_w8a8")
                 out = _forward_prefill_fused_gmm_w8a8(moe, x_2d, topk_weights, topk_indices)
             else:
+                if audit_log is not None:
+                    audit_log.record_kernel("moe_cann_gmm_w8a8")
                 out = moe._forward_cube_gmm_w8a8(x_2d, topk_weights, topk_indices)
         else:
+            if audit_log is not None:
+                audit_log.record_kernel(f"moe_cpu_ref_w8a8[{dispatch_policy}]")
             out = moe._forward_cpu_ref_w8a8(x_2d, topk_weights, topk_indices)
     else:
         if x_2d.device.type == "npu":
@@ -686,6 +718,9 @@ class EnterpriseReplicaWorker:
         chunks_per_decode: int = 1,
         sampling_mode: str = "greedy",
         top_k_cand: int = 64,
+        plan_json: str = "",
+        execution_plan: Optional[ExecutionPlan] = None,
+        moe_dispatch_policy: str = "auto",
     ) -> None:
         self.model = model
         self.cfg = cfg
@@ -698,6 +733,39 @@ class EnterpriseReplicaWorker:
         self.max_graph_batch = min(max_graph_batch, max_slots)
         self.sampling_mode = sampling_mode  # "greedy" or "rl_sample"
         self.top_k_cand = min(int(top_k_cand), int(model.vocab_local))
+        # Optional Plan-to-Execution closed loop
+        self.execution_plan: Optional[ExecutionPlan] = execution_plan
+        if self.execution_plan is None and plan_json:
+            self.execution_plan = load_execution_plan(plan_json)
+        if self.execution_plan is not None:
+            if self.execution_plan.buckets is not None and buckets is None:
+                buckets = list(self.execution_plan.buckets)
+            if self.execution_plan.moe_crossover_t is not None:
+                moe_crossover_t = int(self.execution_plan.moe_crossover_t)
+            if self.execution_plan.moe_dispatch_policy:
+                moe_dispatch_policy = self.execution_plan.moe_dispatch_policy
+        self.moe_dispatch_policy: str = moe_dispatch_policy
+        self.moe_grouped_min_t: int = (
+            int(self.execution_plan.moe_grouped_min_b)
+            if (self.execution_plan is not None and self.execution_plan.moe_grouped_min_b is not None)
+            else 5
+        )
+        self.moe_grouped_max_t: int = (
+            int(self.execution_plan.moe_grouped_max_b)
+            if (self.execution_plan is not None and self.execution_plan.moe_grouped_max_b is not None)
+            else 64
+        )
+        self.dispatch_audit = DispatchAuditLog(
+            plan_id=self.execution_plan.plan_id if self.execution_plan else "inline_default",
+            plan_source=self.execution_plan.source if self.execution_plan else "worker_init",
+        )
+        self.dispatch_audit.requested = {
+            "buckets": list(buckets) if buckets is not None else None,
+            "moe_crossover_t": moe_crossover_t,
+            "moe_dispatch_policy": self.moe_dispatch_policy,
+            "moe_grouped_min_t": self.moe_grouped_min_t,
+            "moe_grouped_max_t": self.moe_grouped_max_t,
+        }
         # Optional lockstep pipes from tp_rank=0 to tp_rank=1..tp_size-1 for TP>1 replicas
         self.tp_follower_pipes: List[object] = []
         # Reserve the final index (max_seq_len - 1) as an isolated dummy KV sink for inactive /
@@ -731,6 +799,15 @@ class EnterpriseReplicaWorker:
                 max_batch=self.max_graph_batch,
                 anchors=bucket_anchors,
             )
+
+        self.dispatch_audit.resolved = {
+            "buckets": list(self.buckets),
+            "moe_crossover_t": self.moe_crossover_t,
+            "moe_dispatch_policy": self.moe_dispatch_policy,
+            "moe_grouped_min_t": self.moe_grouped_min_t,
+            "moe_grouped_max_t": self.moe_grouped_max_t,
+            "use_aclgraph": self.use_aclgraph,
+        }
 
         # 2. Continuous Per-Request KV Slot Pool (TP-sharded KV heads: Nkv // tp_size)
         assert cfg.num_key_value_heads % self.tp_size == 0
@@ -932,7 +1009,15 @@ class EnterpriseReplicaWorker:
             normed_moe, residual = fused_add_rms_norm(
                 attn_out, residual, layer.post_attention_layernorm_weight, layer.eps
             )
-            hidden = _forward_moe_regime2(layer.moe, normed_moe, self.moe_crossover_t)
+            hidden = _forward_moe_regime2(
+                layer.moe,
+                normed_moe,
+                self.moe_crossover_t,
+                grouped_min_t=self.moe_grouped_min_t,
+                grouped_max_t=self.moe_grouped_max_t,
+                dispatch_policy=self.moe_dispatch_policy,
+                audit_log=self.dispatch_audit,
+            )
 
         if not compute_next_token:
             return None
@@ -1108,7 +1193,15 @@ class EnterpriseReplicaWorker:
             normed_moe, residual = fused_add_rms_norm(
                 attn_out_flat, residual, layer.post_attention_layernorm_weight, layer.eps
             )
-            hidden = _forward_moe_regime2(layer.moe, normed_moe, self.moe_crossover_t)
+            hidden = _forward_moe_regime2(
+                layer.moe,
+                normed_moe,
+                self.moe_crossover_t,
+                grouped_min_t=self.moe_grouped_min_t,
+                grouped_max_t=self.moe_grouped_max_t,
+                dispatch_policy=self.moe_dispatch_policy,
+                audit_log=self.dispatch_audit,
+            )
 
         if not last_indices:
             return None
@@ -1238,7 +1331,15 @@ class EnterpriseReplicaWorker:
             normed_moe, residual = fused_add_rms_norm(
                 attn_out, residual, layer.post_attention_layernorm_weight, layer.eps
             )
-            hidden = _forward_moe_regime2(layer.moe, normed_moe, self.moe_crossover_t)
+            hidden = _forward_moe_regime2(
+                layer.moe,
+                normed_moe,
+                self.moe_crossover_t,
+                grouped_min_t=self.moe_grouped_min_t,
+                grouped_max_t=self.moe_grouped_max_t,
+                dispatch_policy=self.moe_dispatch_policy,
+                audit_log=self.dispatch_audit,
+            )
 
         hidden, _ = fused_add_rms_norm(
             hidden, residual, self.model.norm_weight, self.cfg.rms_norm_eps
@@ -1811,6 +1912,10 @@ class EnterpriseReplicaWorker:
                         self.decoding_slots[member.slot_id] = member
                 tok_cursor += 1
 
+    def get_dispatch_audit(self) -> Dict[str, Any]:
+        """Return Plan-to-Execution runtime audit (plan_id, hit_kernels, fallbacks, actual_buckets)."""
+        return self.dispatch_audit.to_dict()
+
     def _run_one_decode_step(self) -> None:
         if not self.decoding_slots:
             return
@@ -1822,10 +1927,13 @@ class EnterpriseReplicaWorker:
         if b_bkt is not None:
             b_run = b_bkt
             use_bucket = True
+            self.dispatch_audit.record_bucket(f"bucket:B{b_run}")
         else:
             b_run = span
             use_bucket = False
             self.stats_overflow_steps += 1
+            self.dispatch_audit.record_bucket(f"eager:B{b_run}")
+            self.dispatch_audit.record_fallback(f"bucket_overflow span={span} > max_bucket={self.buckets[-1]}")
 
         tok_list = [0] * b_run
         pos_list = [self.scratch_pos] * b_run

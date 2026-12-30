@@ -715,6 +715,102 @@ class TestKVCacheAndTechniqueRegistry(unittest.TestCase):
         self.assertEqual(p2["optimal_buckets"], [2])
         self.assertAlmostEqual(p2["expected_layer_us"], 1.0, places=3)
 
+    def test_plan_to_execution_minimal_closed_loop_dispatch_and_audit(self):
+        """Proves editing plan.json directly changes live runtime dispatch & audit telemetry."""
+        import torch
+        from enterprise_engine.worker import EnterpriseReplicaWorker
+        from musmith_npu.config import Qwen3MoEConfig
+        from musmith_npu.dist_utils import DistContext
+        from musmith_npu.engine import EngineConfig, SpecializedEngine
+        from musmith_npu.model import Qwen3MoEModel
+        from musmith_npu.plan_dispatch import ExecutionPlan, load_execution_plan
+
+        tiny_cfg = Qwen3MoEConfig(
+            num_hidden_layers=2,
+            hidden_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            vocab_size=128,
+            num_experts=8,
+            num_experts_per_tok=2,
+            moe_intermediate_size=32,
+        )
+        ctx = DistContext(rank=0, local_rank=0, world_size=1, device=torch.device("cpu"), is_npu=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Compile ExecutionPlan directly from hw_opt_framework run_dir (`03_fusion_plan.json` + `05_runtime_config.json`)
+            fw_dir = Path(tmp) / "fw_run"
+            run_l0_probe(fw_dir, model_preset="qwen3-30b-a3b", topo_preset="910b2c_1card")
+            run_s1_s2_planning(fw_dir, precision_name="w8a8", batch_local=1, seq_len=1024, max_seq_len=2048, force_dp=1, force_tp=1)
+            run_l3_search(fw_dir)
+            run_l4_planning(fw_dir, scenario="enterprise", max_batch=32)
+
+            fw_plan = load_execution_plan(fw_dir)
+            self.assertTrue(fw_plan.plan_id.startswith("fw_"))
+            self.assertTrue(fw_plan.cross_layer_fusion)
+            self.assertIsNotNone(fw_plan.buckets)
+
+            # 2. Prove SpecializedEngine honors two contrasting plan.json files & records distinct hit_kernels
+            p_cross = ExecutionPlan(
+                plan_id="plan_cross_on",
+                cross_layer_fusion=True,
+                attn_quant="w8a8",
+                lm_head_quant="w8a8",
+                moe_layout="nk",
+                moe_dispatch_policy="indexed",
+            ).save(Path(tmp) / "p_cross.json")
+            p_nocross = ExecutionPlan(
+                plan_id="plan_cross_off",
+                cross_layer_fusion=False,
+                attn_quant="bf16",
+                lm_head_quant="bf16",
+                moe_layout="kn",
+                moe_dispatch_policy="compact",
+            ).save(Path(tmp) / "p_nocross.json")
+
+            eng_a = SpecializedEngine(
+                EngineConfig(model_dir="", max_batch_size=2, max_seq_len=64, use_aclgraph=False, quant="w8a8", plan_json=str(p_cross)),
+                ctx, model_cfg=tiny_cfg, load_weights=False, verbose=False,
+            )
+            eng_b = SpecializedEngine(
+                EngineConfig(model_dir="", max_batch_size=2, max_seq_len=64, use_aclgraph=False, quant="w8a8", plan_json=str(p_nocross)),
+                ctx, model_cfg=tiny_cfg, load_weights=False, verbose=False,
+            )
+            prompt = torch.tensor([[1, 2, 3, 4]], dtype=torch.int64)
+            _ = eng_a.generate(prompt, max_new_tokens=3)
+            _ = eng_b.generate(prompt, max_new_tokens=3)
+
+            aud_a = eng_a.get_dispatch_audit()
+            aud_b = eng_b.get_dispatch_audit()
+            self.assertEqual(aud_a["plan_id"], "plan_cross_on")
+            self.assertEqual(aud_b["plan_id"], "plan_cross_off")
+            self.assertIn("cross_layer_ring_w8a8", aud_a["hit_kernels"])
+            self.assertIn("lm_head_i8_fused_argmax", aud_a["hit_kernels"])
+            self.assertIn("moe_indexed_nk", aud_a["hit_kernels"])
+            self.assertIn("standard_layer_decode", aud_b["hit_kernels"])
+            self.assertIn("lm_head_bf16", aud_b["hit_kernels"])
+            self.assertIn("moe_compact_kn", aud_b["hit_kernels"])
+
+            # 3. Prove EnterpriseReplicaWorker consumes plan.json buckets & moe_dispatch_policy and logs actual_buckets
+            p_worker = ExecutionPlan(
+                plan_id="worker_custom_bkts",
+                buckets=[1, 3, 6],
+                moe_dispatch_policy="indexed",
+                moe_crossover_t=6,
+            ).save(Path(tmp) / "p_worker.json")
+            tiny_model = Qwen3MoEModel(tiny_cfg, ctx, max_seq_len=64, dtype=torch.bfloat16, quant="w8a8")
+            worker = EnterpriseReplicaWorker(
+                tiny_model, tiny_cfg, max_slots=8, max_graph_batch=6, max_seq_len=64,
+                use_aclgraph=False, plan_json=str(p_worker),
+            )
+            self.assertEqual(worker.buckets, [1, 3, 6])
+            self.assertEqual(worker.moe_dispatch_policy, "indexed")
+            w_aud = worker.get_dispatch_audit()
+            self.assertEqual(w_aud["plan_id"], "worker_custom_bkts")
+            self.assertEqual(w_aud["resolved"]["buckets"], [1, 3, 6])
+            self.assertEqual(w_aud["resolved"]["moe_dispatch_policy"], "indexed")
+
 
 if __name__ == "__main__":
     unittest.main()

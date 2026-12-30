@@ -14,6 +14,7 @@ from .dist_utils import DistContext, barrier, synchronize
 from .kernels import get_kernel, load_custom_kernels
 from .kv_cache import StaticKVCache
 from .model import Qwen3MoEModel
+from .plan_dispatch import DispatchAuditLog, ExecutionPlan, load_execution_plan
 from .weights import load_qwen3_moe_weights
 
 
@@ -37,6 +38,8 @@ class EngineConfig:
     spec_decode: str = "off"            # "off" | "ngram" (100% lossless Prompt-Lookup greedy verification)
     spec_k: int = 4                    # Draft lookahead K for lossless N-gram speculative decoding
     spec_ngram_size: int = 3           # Suffix N-gram match window for Prompt-Lookup drafting
+    plan_json: str = ""                # Optional path to ExecutionPlan JSON or hw_opt_framework run_dir!
+    moe_dispatch_policy: str = "auto"  # "auto" | "indexed" | "compact" | "cann"
 
 
 @dataclass
@@ -89,25 +92,67 @@ class SpecializedEngine:
         self.verbose = verbose
         load_custom_kernels(verbose=(verbose and ctx.is_main))
 
+        # Optional Plan-to-Execution closed-loop override from ExecutionPlan JSON / framework run_dir
+        self.execution_plan: Optional[ExecutionPlan] = None
+        if engine_cfg.plan_json:
+            self.execution_plan = load_execution_plan(engine_cfg.plan_json)
+            if self.execution_plan.attn_quant is not None:
+                engine_cfg.attn_quant = self.execution_plan.attn_quant
+            if self.execution_plan.lm_head_quant is not None:
+                engine_cfg.lm_head_quant = self.execution_plan.lm_head_quant
+            if self.execution_plan.moe_layout is not None:
+                engine_cfg.moe_layout = self.execution_plan.moe_layout
+            if self.execution_plan.cross_layer_fusion is not None:
+                engine_cfg.enable_cross_layer_fusion = bool(self.execution_plan.cross_layer_fusion)
+            if self.execution_plan.moe_grouped_min_b is not None:
+                engine_cfg.moe_grouped_min_b = int(self.execution_plan.moe_grouped_min_b)
+            if self.execution_plan.moe_dispatch_policy:
+                engine_cfg.moe_dispatch_policy = self.execution_plan.moe_dispatch_policy
+
+        self.dispatch_audit = DispatchAuditLog(
+            plan_id=self.execution_plan.plan_id if self.execution_plan else "inline_default",
+            plan_source=self.execution_plan.source if self.execution_plan else "engine_cfg",
+        )
+        self.dispatch_audit.requested = {
+            "quant": engine_cfg.quant,
+            "attn_quant": engine_cfg.attn_quant,
+            "lm_head_quant": engine_cfg.lm_head_quant,
+            "moe_layout": engine_cfg.moe_layout,
+            "enable_cross_layer_fusion": engine_cfg.enable_cross_layer_fusion,
+            "moe_dispatch_policy": engine_cfg.moe_dispatch_policy,
+            "moe_grouped_min_b": engine_cfg.moe_grouped_min_b,
+        }
+
         if verbose and ctx.is_main:
             print(
                 f"[engine] Building Qwen3-30B-A3B (L={self.cfg.num_hidden_layers}, "
                 f"H={self.cfg.hidden_size}, E={self.cfg.num_experts}, K={self.cfg.num_experts_per_tok}, "
-                f"TP={ctx.world_size}, quant={engine_cfg.quant}, max_B={engine_cfg.max_batch_size}, "
-                f"max_S={engine_cfg.max_seq_len}, aclgraph={engine_cfg.use_aclgraph}, attn={engine_cfg.attn_backend})",
+                f"TP={ctx.world_size}, quant={engine_cfg.quant}, plan={self.dispatch_audit.plan_id}, "
+                f"max_B={engine_cfg.max_batch_size}, max_S={engine_cfg.max_seq_len}, "
+                f"aclgraph={engine_cfg.use_aclgraph}, attn={engine_cfg.attn_backend})",
                 flush=True,
             )
 
-        resolved_grouped_min_b = (
-            int(engine_cfg.moe_grouped_min_b)
-            if int(engine_cfg.moe_grouped_min_b) > 0
-            else (2 if (engine_cfg.quant == "w8a8" and ctx.world_size == 1) else 6)
-        )
+        if engine_cfg.moe_dispatch_policy == "indexed":
+            resolved_grouped_min_b = 10**6
+        elif engine_cfg.moe_dispatch_policy == "compact":
+            resolved_grouped_min_b = 1
+        else:
+            resolved_grouped_min_b = (
+                int(engine_cfg.moe_grouped_min_b)
+                if int(engine_cfg.moe_grouped_min_b) > 0
+                else (2 if (engine_cfg.quant == "w8a8" and ctx.world_size == 1) else 6)
+            )
         resolved_moe_layout = engine_cfg.moe_layout
         if resolved_moe_layout == "nk" and ctx.is_npu:
             needed_nk = "indexed_cube_gemv_int8_nk" if engine_cfg.quant == "w8a8" else "indexed_cube_gemv_bf16_nk"
             if get_kernel(needed_nk) is None:
+                self.dispatch_audit.record_fallback(f"moe_layout nk->kn: missing kernel {needed_nk}")
                 resolved_moe_layout = "kn"
+        if engine_cfg.enable_cross_layer_fusion and (engine_cfg.quant != "w8a8" or ctx.world_size != 1):
+            self.dispatch_audit.record_fallback(
+                f"cross_layer_fusion disabled: requires w8a8 & tp=1 (got quant={engine_cfg.quant}, tp={ctx.world_size})"
+            )
         self.model = Qwen3MoEModel(
             cfg=self.cfg,
             ctx=ctx,
@@ -122,6 +167,15 @@ class SpecializedEngine:
             moe_layout=resolved_moe_layout,
             lm_head_quant=engine_cfg.lm_head_quant,
         )
+        self.dispatch_audit.resolved = {
+            "quant": engine_cfg.quant,
+            "attn_quant": self.model.attn_quant,
+            "lm_head_quant": "w8a8" if self.model.is_lm_head_w8a8 else "bf16",
+            "moe_layout": self.model.moe_layout,
+            "enable_cross_layer_fusion": self.model.enable_cross_layer_fusion,
+            "moe_grouped_min_b": resolved_grouped_min_b,
+            "moe_dispatch_policy": engine_cfg.moe_dispatch_policy,
+        }
 
         if load_weights:
             load_qwen3_moe_weights(
@@ -152,6 +206,26 @@ class SpecializedEngine:
         self._uses_fia_only = bool(ctx.is_npu and engine_cfg.attn_backend in ("auto", "fia"))
 
         barrier(ctx)
+
+    def get_dispatch_audit(self) -> Dict[str, object]:
+        """Return live Plan-to-Execution dispatch audit (plan_id, hit_kernels, fallbacks, actual_buckets)."""
+        return self.dispatch_audit.to_dict()
+
+    def record_decode_dispatch(self, bsz: int, kv_window: int, used_graph: bool) -> None:
+        """Record executed decode bucket and active kernel family tags into DispatchAuditLog."""
+        tag = f"aclgraph:B{bsz}_W{kv_window}" if used_graph else f"eager:B{bsz}_W{kv_window}"
+        self.dispatch_audit.record_bucket(tag)
+        if self.model.enable_cross_layer_fusion and self.model.is_w8a8 and self.ctx.world_size == 1:
+            self.dispatch_audit.record_kernel("cross_layer_ring_w8a8")
+        else:
+            self.dispatch_audit.record_kernel("standard_layer_decode")
+        if bsz >= int(self.dispatch_audit.resolved.get("moe_grouped_min_b", 2)):
+            self.dispatch_audit.record_kernel(f"moe_compact_{self.model.moe_layout}")
+        else:
+            self.dispatch_audit.record_kernel(f"moe_indexed_{self.model.moe_layout}")
+        self.dispatch_audit.record_kernel(
+            "lm_head_i8_fused_argmax" if self.model.is_lm_head_w8a8 else "lm_head_bf16"
+        )
 
     def _select_kv_window(self, needed_seq: int) -> int:
         for bkt in (512, 1280, 2048, 4096, 8192):
@@ -412,6 +486,7 @@ class SpecializedEngine:
 
         slot_u = self._get_or_create_slot(bsz, kv_window, for_graph=use_graph, unroll=unroll)
         slot1 = slot_u
+        self.record_decode_dispatch(bsz=bsz, kv_window=kv_window, used_graph=use_graph)
 
         prompt_dev = prompt_ids.to(device=self.ctx.device, dtype=torch.int64, non_blocking=True)
         self.kv_cache.reset()
