@@ -259,6 +259,13 @@ def comm_time_us(
             msg_bytes / bw_bytes_per_us
         )
         return min(t_tree, t_ring)
+    if collective == "allgather":
+        # msg_bytes = total gathered tensor bytes across `group_size` ranks
+        steps = max(1, math.ceil(math.log2(group_size)))
+        transfer_bytes = ((group_size - 1) / group_size) * msg_bytes
+        t_tree = steps * alpha + transfer_bytes / bw_bytes_per_us
+        t_ring = (group_size - 1) * alpha + transfer_bytes / bw_bytes_per_us
+        return min(t_tree, t_ring)
     if collective == "alltoall":
         return (group_size - 1) * alpha + ((group_size - 1) / group_size) * (
             msg_bytes / bw_bytes_per_us

@@ -511,8 +511,11 @@ def validate_g5(run_dir: str | Path, strict_live: bool = False) -> GateResult:
     )
     imb_ok = float(mc.get("replica_load_imbalance_pct", 100.0)) <= 10.0
     no_lockstep = bool(mc.get("zero_cross_dp_lockstep", False))
-    tput_val = sla.get("throughput_met", "N/A")
-    tput_ok = True if tput_val in ("N/A", None) else bool(tput_val)
+    tput_val = sla.get("throughput_met", None)
+    if strict_live:
+        tput_ok = isinstance(tput_val, bool) and tput_val
+    else:
+        tput_ok = True if tput_val in ("N/A", None) else bool(tput_val)
     sla_ok = bool(sla.get("ttft_met", False)) and bool(sla.get("tpot_met", False)) and tput_ok
 
     checks = [
@@ -523,7 +526,7 @@ def validate_g5(run_dir: str | Path, strict_live: bool = False) -> GateResult:
             "target_sla_met",
             sla_ok,
             str(sla),
-            "ttft_met & tpot_met == True (and throughput_met if specified)",
+            "ttft_met & tpot_met & throughput_met == True" if strict_live else "ttft_met & tpot_met == True (and throughput_met if specified)",
         ),
     ]
     passed = all(c.passed for c in checks)
@@ -578,11 +581,12 @@ def _compute_scope_matched_dram_ref(rdir: Path, p3: Dict[str, object], tel: Dict
     return q_actual_legacy, q_ref_legacy, "legacy_gib_48l"
 
 
-def diagnose_bottleneck(run_dir: str | Path) -> DiagnosisResult:
+def diagnose_bottleneck(run_dir: str | Path, strict_live: bool = False) -> DiagnosisResult:
     """G6 Closed-Loop Bottleneck Diagnosis Router (Diagram C).
 
-    Rejects empty/missing telemetry (never falsely converges!) and compares PMU traffic using
-    matched byte units & scope before routing to the responsible layer/node.
+    Rejects empty/missing telemetry (and in `strict_live=True` rejects omitted raw telemetry fields
+    instead of filling silent defaults!), aligns imbalance threshold with G5 (10.0%), and reports
+    ALL active alerts simultaneously (`all_alerts`) so coupled multi-layer bottlenecks are never masked.
     """
     rdir = Path(run_dir)
     p6_path = rdir / "06_e2e_audit_report.json"
@@ -611,6 +615,29 @@ def diagnose_bottleneck(run_dir: str | Path) -> DiagnosisResult:
             recommended_actions=["Populate real Wall-Clock & msprof telemetry before running G6 diagnosis."],
         )
 
+    if strict_live:
+        missing_fields: List[str] = []
+        for req_k in ("comm_and_replica_idle_pct", "host_bubble_pct", "effective_hbm_bw_util_pct", "dram_scope"):
+            if req_k not in tel or tel.get(req_k) is None:
+                missing_fields.append(f"telemetry.{req_k}")
+        if "msprof_actual_dram_gb_per_step" not in tel and "msprof_actual_dram_bytes_per_step" not in tel:
+            missing_fields.append("telemetry.msprof_actual_dram_{gb|bytes}_per_step")
+        if "latency_pad_tax_pct" not in tel and "pad_waste_pct" not in tel:
+            missing_fields.append("telemetry.latency_pad_tax_pct")
+        if not isinstance(sla.get("throughput_met"), bool):
+            missing_fields.append("sla_check.throughput_met")
+        if missing_fields:
+            return DiagnosisResult(
+                converged=False,
+                primary_bottleneck=f"UNVERIFIED (strict-live): missing required evidence {missing_fields}",
+                rollback_node="S7",
+                layer_tag="UNVERIFIED",
+                evidence={"missing_fields": missing_fields},
+                recommended_actions=[
+                    "Populate all mandatory raw telemetry & SLA fields (never rely on silent defaults in strict-live acceptance)."
+                ],
+            )
+
     q_actual_gb, q_ref_gb, dram_scope_used = _compute_scope_matched_dram_ref(rdir, p3, tel)
 
     comm_idle_pct = float(tel.get("comm_and_replica_idle_pct", 0.0))
@@ -626,9 +653,27 @@ def diagnose_bottleneck(run_dir: str | Path) -> DiagnosisResult:
     bw_util_pct = float(tel.get("effective_hbm_bw_util_pct", 80.0))
     compute_util_pct = float(tel.get("effective_compute_util_pct", 70.0))
     is_compute_bound = bool(tel.get("is_compute_bound", False))
-    tput_val = sla.get("throughput_met", "N/A")
-    tput_ok = True if tput_val in ("N/A", None) else bool(tput_val)
+    tput_val = sla.get("throughput_met", None)
+    tput_ok = (isinstance(tput_val, bool) and tput_val) if strict_live else (True if tput_val in ("N/A", None) else bool(tput_val))
     sla_met = bool(sla.get("ttft_met", False)) and bool(sla.get("tpot_met", False)) and tput_ok
+
+    # Collect ALL active alerts simultaneously so coupled bottlenecks (e.g. L4 + L2) are never masked!
+    pad_bad = (latency_pad_tax_pct > 10.0) if (latency_pad_tax_pct is not None) else (pad_waste_pct > 15.0)
+    all_alerts: List[str] = []
+    if replica_imbalance_pct > 10.0:
+        all_alerts.append(f"L5.3:replica_imbalance={replica_imbalance_pct:.1f}%>10.0%")
+    if comm_idle_pct > 15.0:
+        all_alerts.append(f"L5.1-L5.2:comm_idle={comm_idle_pct:.1f}%>15.0%")
+    if host_bubble_pct > 10.0 or pad_bad or straggler_pct > 15.0:
+        all_alerts.append(
+            f"L4:host={host_bubble_pct:.1f}%,lat_tax={latency_pad_tax_pct},pad={pad_waste_pct:.1f}%,tail={straggler_pct:.1f}%"
+        )
+    if dram_ratio > 1.15:
+        all_alerts.append(f"L3:dram_ratio={dram_ratio:.3f}x>1.15x")
+    if (not is_compute_bound and bw_util_pct < 75.0) or (is_compute_bound and compute_util_pct < 65.0):
+        all_alerts.append(f"L2:bw_util={bw_util_pct:.1f}%,compute_util={compute_util_pct:.1f}%")
+    if not sla_met:
+        all_alerts.append("SLA:unmet")
 
     evidence = {
         "comm_and_replica_idle_pct": comm_idle_pct,
@@ -644,20 +689,21 @@ def diagnose_bottleneck(run_dir: str | Path) -> DiagnosisResult:
         "effective_hbm_bw_util_pct": bw_util_pct,
         "effective_compute_util_pct": compute_util_pct,
         "sla_met": sla_met,
+        "all_alerts": all_alerts,
     }
 
-    # Rule 1: Multi-card communication / sync / replica imbalance (L5)
-    if comm_idle_pct > 15.0 or replica_imbalance_pct > 15.0:
-        if replica_imbalance_pct > 15.0:
+    # Rule 1: Multi-card communication / sync / replica imbalance (L5) — aligned with G5 10.0% gate!
+    if comm_idle_pct > 15.0 or replica_imbalance_pct > 10.0:
+        if replica_imbalance_pct > 10.0:
             return DiagnosisResult(
                 converged=False,
-                primary_bottleneck="Cross-replica or MoE expert load imbalance",
+                primary_bottleneck="Cross-replica or MoE expert load imbalance (>10.0%)",
                 rollback_node="S7",
                 layer_tag="L5.3",
                 evidence=evidence,
                 recommended_actions=[
-                    "Replace round-robin with multi-dim load-aware routing (KV/ActiveToken + Prefill - PrefixHit).",
-                    "For offline/RL waves, apply LPT scheduling; if EP>1, balance/replicate hot Zipf experts.",
+                    "Replace round-robin/in-flight with remaining-work load-aware routing (prefill + active decode slots).",
+                    "For offline/RL waves, apply LPT group scheduling; if EP>1, balance/replicate hot Zipf experts.",
                 ],
             )
         return DiagnosisResult(
@@ -673,9 +719,6 @@ def diagnose_bottleneck(run_dir: str | Path) -> DiagnosisResult:
         )
 
     # Rule 2: Runtime overhead / Hardware Latency PadTax / Straggler tail (L4)
-    # Uses `latency_pad_tax_pct > 10.0%` when available (preventing false S6 rollback when intentional
-    # over-padding on flat L(B) plateaus yields high Token PadWaste yet low Latency PadTax!).
-    pad_bad = (latency_pad_tax_pct > 10.0) if (latency_pad_tax_pct is not None) else (pad_waste_pct > 15.0)
     if host_bubble_pct > 10.0 or pad_bad or straggler_pct > 15.0:
         return DiagnosisResult(
             converged=False,
@@ -760,7 +803,7 @@ def validate_gate(run_dir: str | Path, gate_id: str, strict_live: bool = False) 
         return validate_g5(run_dir, strict_live=strict_live)
     if g == "G6":
         g5_res = validate_g5(run_dir, strict_live=strict_live)
-        diag = diagnose_bottleneck(run_dir)
+        diag = diagnose_bottleneck(run_dir, strict_live=strict_live)
         g6_passed = g5_res.passed and diag.converged
         checks = [
             GateCheckItem(

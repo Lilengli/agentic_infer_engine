@@ -1548,7 +1548,7 @@ class EnterpriseReplicaWorker:
         if ideal_eff >= cur_eff:
             return
 
-        synchronize(self.ctx)
+        synchronize(self.model.ctx)
         t0 = time.perf_counter()
         moved = 0
         while True:
@@ -1571,7 +1571,7 @@ class EnterpriseReplicaWorker:
             moved += 1
 
         if moved > 0:
-            synchronize(self.ctx)
+            synchronize(self.model.ctx)
             self.stats_compacted_slots += moved
             self.stats_compact_ms += (time.perf_counter() - t0) * 1000.0
 

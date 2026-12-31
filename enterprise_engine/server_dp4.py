@@ -316,6 +316,8 @@ class DP4Coordinator:
             ]
 
         self.device_ids = [d for g in self.device_groups for d in g]
+        if len(set(self.device_ids)) != len(self.device_ids):
+            raise ValueError(f"Duplicate device IDs detected across device_groups={self.device_groups}")
         self.num_replicas = len(self.device_groups)
         self.verbose = verbose
 
@@ -514,13 +516,15 @@ class DP4Coordinator:
         ignore_eos: bool = False,
         use_shared_prefix: bool = True,
         base_seed: int = 202600,
+        routing_policy: str = "lpt",
     ) -> tuple[RLRolloutWaveMetrics, List[RequestResult]]:
         """Execute ONE synchronous GRPO/PPO RL Rollout Wave (M prompts x G trajectories) across all DP replicas.
 
         Features:
           - Shared-Prefix Prefill + O(1) KV Slot Cloning across each prompt's G trajectories (optional ablation toggle).
-          - Automatic 3-Tier Roofline MoE switching: CompactGroupedCube during bulk wave (B>4) ->
-            IndexedCubeGemv during long-tail straggler decay (B=1..4)!
+          - LPT (Longest Processing Time) group bin-packing (`routing_policy='lpt'`) using ONLY known
+            pre-execution group cost (`prompt_len` + known `max_new_tokens` cap, zero future-length cheating!)
+            while keeping each group co-located for Shared-Prefix KV Clone; supports `'round_robin'` for A/B.
           - Returns exact critical-path phase breakdown (Prefill / KV Clone / Main Wave / Mid Decay / Straggler Tail).
         """
         self.reset_all()
@@ -530,16 +534,19 @@ class DP4Coordinator:
             assert len(max_new_tokens_per_traj) == total_trajs
 
         t_start = time.perf_counter()
+        # Build all groups first so LPT can sort by known pre-execution group cost without future info!
+        groups_to_place: List[tuple[int, float, List[EnterpriseRequest]]] = []
         req_id = 0
         for g_idx, p_ids in enumerate(prompt_ids_list):
-            target_r = g_idx % self.num_replicas
             grp_reqs: List[EnterpriseRequest] = []
-            for k in range(group_size):
+            max_cap = 0
+            for _k in range(group_size):
                 max_tok = (
                     int(max_new_tokens_per_traj[req_id])
                     if max_new_tokens_per_traj is not None
                     else int(default_max_new_tokens)
                 )
+                max_cap = max(max_cap, max_tok)
                 grp_reqs.append(
                     EnterpriseRequest(
                         req_id=req_id,
@@ -555,7 +562,22 @@ class DP4Coordinator:
                     )
                 )
                 req_id += 1
+            # Known pre-execution work estimate: prompt tokens (prefill) + group_size * known cap (decode)
+            est_cost = float(len(p_ids)) + 0.25 * float(group_size * max_cap)
+            groups_to_place.append((g_idx, est_cost, grp_reqs))
 
+        if routing_policy == "lpt":
+            replica_load = [0.0] * self.num_replicas
+            order = sorted(groups_to_place, key=lambda x: (-x[1], x[0]))
+            assignments: List[tuple[int, List[EnterpriseRequest]]] = []
+            for _g_idx, est_cost, grp_reqs in order:
+                target_r = min(range(self.num_replicas), key=lambda r: (replica_load[r], r))
+                replica_load[target_r] += est_cost
+                assignments.append((target_r, grp_reqs))
+        else:
+            assignments = [(g_idx % self.num_replicas, grp_reqs) for g_idx, _c, grp_reqs in groups_to_place]
+
+        for target_r, grp_reqs in assignments:
             if use_shared_prefix and group_size > 1:
                 self._in_queues[target_r].put(("ROLLOUT_GROUP", grp_reqs))
             else:
@@ -638,11 +660,18 @@ class DP4Coordinator:
         max_new_tokens: int,
         max_concurrency: int,
         ignore_eos: bool = True,
+        routing_policy: str = "load_aware",
     ) -> tuple[ServingBenchmarkMetrics, List[RequestResult]]:
-        """Closed-loop benchmark matching `vllm bench serve --max-concurrency C` apples-to-apples!"""
+        """Closed-loop benchmark matching `vllm bench serve --max-concurrency C` apples-to-apples!
+
+        Supports `routing_policy='load_aware'` (balances known remaining prompt tokens + active decode
+        slots without peeking at future output length) vs `'in_flight'` (simple request-count baseline).
+        """
         self.reset_all()
         num_prompts = len(prompts)
         in_flight_per_replica = [0] * self.num_replicas
+        in_flight_prompt_toks = [0] * self.num_replicas
+        req_prompt_len_map: Dict[int, int] = {}
         rr_cursor = 0
 
         next_req_idx = 0
@@ -650,11 +679,22 @@ class DP4Coordinator:
 
         def submit_one(now: float) -> None:
             nonlocal next_req_idx, rr_cursor
-            best_r = min(
-                range(self.num_replicas),
-                key=lambda r: (in_flight_per_replica[r], (r - rr_cursor) % self.num_replicas),
-            )
+            if routing_policy == "load_aware":
+                best_r = min(
+                    range(self.num_replicas),
+                    key=lambda r: (
+                        in_flight_prompt_toks[r] + 256 * in_flight_per_replica[r],
+                        in_flight_per_replica[r],
+                        (r - rr_cursor) % self.num_replicas,
+                    ),
+                )
+            else:
+                best_r = min(
+                    range(self.num_replicas),
+                    key=lambda r: (in_flight_per_replica[r], (r - rr_cursor) % self.num_replicas),
+                )
             rr_cursor = (best_r + 1) % self.num_replicas
+            p_len = len(prompts[next_req_idx])
             req = EnterpriseRequest(
                 req_id=next_req_idx,
                 prompt_ids=list(prompts[next_req_idx]),
@@ -663,6 +703,8 @@ class DP4Coordinator:
                 submit_time=now,
             )
             in_flight_per_replica[best_r] += 1
+            in_flight_prompt_toks[best_r] += p_len
+            req_prompt_len_map[next_req_idx] = p_len
             self._in_queues[best_r].put(("REQ", req))
             next_req_idx += 1
 
@@ -677,6 +719,7 @@ class DP4Coordinator:
                 res: RequestResult = payload
                 completed.append(res)
                 in_flight_per_replica[r_id] -= 1
+                in_flight_prompt_toks[r_id] = max(0, in_flight_prompt_toks[r_id] - req_prompt_len_map.pop(res.req_id, 0))
                 if next_req_idx < num_prompts:
                     submit_one(time.perf_counter())
 

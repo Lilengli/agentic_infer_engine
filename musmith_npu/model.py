@@ -578,12 +578,16 @@ class Qwen3MoEModel(nn.Module):
         self,
         last_hidden: torch.Tensor,
         top_k_cand: int = 64,
+        packed_comm: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """ACLGraph-safe vocab-sharded Top-K candidates + exact full-vocab logsumexp for RL sampling.
 
-        Exchanges ONLY [B, top_k_cand] values/indices + [B, 1] logsumexp across TP ranks (~10 KB vs
-        600 KB full-vocab all_gather!) while preserving the EXACT full-151,936-vocab logsumexp
-        denominator for PPO/GRPO per-token logprobs!
+        Contract: returns `cand_logits` (raw logits), `cand_ids` (global vocab IDs), and `global_lse`
+        (exact full-151,936-vocab logsumexp denominator), so `raw_logprob = cand_logit - global_lse`.
+        When `packed_comm=True` (default), packs `[local_lse, local_vals, global_idx_i32]` as raw
+        `int32` bits (zero FTZ risk, 100% bit-exact for vocab < 2^31) into ONE single `all_gather`
+        (`516 B/rank/row` -> `1,032 B/row` gathered on TP=2, vs `303,872 B` BF16 / `607,744 B` FP32
+        full-vocab AllGather, cutting collectives from 3 -> 1!).
 
         Returns:
             cand_logits: [B, k_eff] float32 descending logits
@@ -599,10 +603,35 @@ class Qwen3MoEModel(nn.Module):
         if self.ctx.world_size == 1:
             return local_vals, global_idx, local_lse.squeeze(-1)
 
-        all_lse = all_gather_concat(local_lse, self.ctx, dim=-1)     # [B, TP]
-        global_lse = torch.logsumexp(all_lse, dim=-1)                # [B]
-        all_vals = all_gather_concat(local_vals, self.ctx, dim=-1)   # [B, TP * k_eff]
-        all_idx = all_gather_concat(global_idx, self.ctx, dim=-1)    # [B, TP * k_eff]
+        if packed_comm:
+            # Pack [local_lse (1), local_vals (k_eff), global_idx (k_eff)] into ONE int32 buffer
+            # to avoid floating-point FTZ on subnormal bit patterns while using 1 collective launch!
+            bsz = local_vals.shape[0]
+            packed = torch.cat(
+                [
+                    local_lse.contiguous().view(torch.int32),
+                    local_vals.contiguous().view(torch.int32),
+                    global_idx.to(torch.int32),
+                ],
+                dim=-1,
+            )  # [B, 1 + 2 * k_eff] int32
+            gathered = all_gather_concat(packed, self.ctx, dim=-1).view(
+                bsz, self.ctx.world_size, 1 + 2 * k_eff
+            )
+            all_lse = gathered[:, :, 0].contiguous().view(torch.float32)  # [B, TP]
+            global_lse = torch.logsumexp(all_lse, dim=-1)                 # [B]
+            all_vals = gathered[:, :, 1 : 1 + k_eff].contiguous().view(torch.float32).reshape(
+                bsz, self.ctx.world_size * k_eff
+            )
+            all_idx = gathered[:, :, 1 + k_eff :].reshape(
+                bsz, self.ctx.world_size * k_eff
+            ).to(torch.long)
+        else:
+            all_lse = all_gather_concat(local_lse, self.ctx, dim=-1)     # [B, TP]
+            global_lse = torch.logsumexp(all_lse, dim=-1)                # [B]
+            all_vals = all_gather_concat(local_vals, self.ctx, dim=-1)   # [B, TP * k_eff]
+            all_idx = all_gather_concat(global_idx, self.ctx, dim=-1)    # [B, TP * k_eff]
+
         top_vals, top_pos = torch.topk(all_vals, k=k_eff, dim=-1, sorted=True)
         top_ids = all_idx.gather(-1, top_pos)
         return top_vals, top_ids, global_lse

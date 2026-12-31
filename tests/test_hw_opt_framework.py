@@ -1105,6 +1105,81 @@ class TestKVCacheAndTechniqueRegistry(unittest.TestCase):
             save_json(d / "05_runtime_config.json", cfg16)
             self.assertFalse(validate_gate(d, "G4").passed)
 
+    def test_l5_audit_fixes_allgather_strict_g5_g6_and_multi_alerts(self):
+        """Regression tests for all GPT L5 audit findings (allgather, strict-live G5/G6 holes, 10% align, multi-alerts)."""
+        hw = HardwareSpec()
+        # 1. L0.4 allgather modeling
+        self.assertEqual(comm_time_us(607744, "allgather", 1, "HCCS", hw), 0.0)
+        t_ag_hccs = comm_time_us(607744, "allgather", 2, "HCCS", hw)
+        t_ag_phb = comm_time_us(607744, "allgather", 2, "PHB", hw)
+        self.assertGreater(t_ag_phb, t_ag_hccs * 4.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            run_l0_probe(d, model_preset="qwen3-30b-a3b", topo_preset="910b2c_4card_2x2")
+            run_s1_s2_planning(d, precision_name="w8a8", batch_local=16, seq_len=1024, max_seq_len=2048)
+            run_l3_search(d)
+
+            # 2. GPT counterexample A: partial 06 report omitting throughput_met & raw telemetry MUST FAIL strict-live G5 & G6!
+            save_json(
+                d / "06_e2e_audit_report.json",
+                {
+                    "fairness_audit": {"both_engines_real_weights": True, "same_workload_and_protocol": True},
+                    "multi_card_metrics": {"replica_load_imbalance_pct": 2.0, "zero_cross_dp_lockstep": True},
+                    "sla_check": {"ttft_met": True, "tpot_met": True},
+                    "telemetry": {"host_bubble_pct": 2.0},
+                },
+            )
+            self.assertFalse(validate_gate(d, "G5", strict_live=True).passed)
+            self.assertFalse(validate_gate(d, "G6", strict_live=True).passed)
+            self.assertEqual(diagnose_bottleneck(d, strict_live=True).layer_tag, "UNVERIFIED")
+
+            # 3. GPT counterexample B: 12% imbalance MUST fail G5 AND trigger L5.3 in diagnose_bottleneck (no 10% vs 15% dead zone!)
+            save_json(
+                d / "06_e2e_audit_report.json",
+                {
+                    "fairness_audit": {"both_engines_real_weights": True, "same_workload_and_protocol": True},
+                    "multi_card_metrics": {"replica_load_imbalance_pct": 12.0, "zero_cross_dp_lockstep": True},
+                    "sla_check": {"ttft_met": True, "tpot_met": True, "throughput_met": True},
+                    "telemetry": {
+                        "comm_and_replica_idle_pct": 1.0,
+                        "host_bubble_pct": 2.0,
+                        "latency_pad_tax_pct": 3.0,
+                        "straggler_tail_pct": 1.0,
+                        "dram_scope": "transformer_layers_only",
+                        "msprof_actual_dram_gb_per_step": load_json(d / "03_fusion_plan.json")["metrics"]["full_model_layers_dram_bytes_fused_ref"] / 1e9,
+                        "effective_hbm_bw_util_pct": 85.0,
+                    },
+                },
+            )
+            self.assertFalse(validate_gate(d, "G5", strict_live=True).passed)
+            diag12 = diagnose_bottleneck(d, strict_live=True)
+            self.assertFalse(diag12.converged)
+            self.assertEqual(diag12.layer_tag, "L5.3")
+
+            # 4. GPT Q8: Coupled L4 + L2 bottleneck must surface BOTH alerts simultaneously in `evidence["all_alerts"]`!
+            save_json(
+                d / "06_e2e_audit_report.json",
+                {
+                    "fairness_audit": {"both_engines_real_weights": True, "same_workload_and_protocol": True},
+                    "multi_card_metrics": {"replica_load_imbalance_pct": 2.0, "zero_cross_dp_lockstep": True},
+                    "sla_check": {"ttft_met": True, "tpot_met": True, "throughput_met": True},
+                    "telemetry": {
+                        "comm_and_replica_idle_pct": 1.0,
+                        "host_bubble_pct": 14.0,
+                        "latency_pad_tax_pct": 3.0,
+                        "straggler_tail_pct": 1.0,
+                        "dram_scope": "transformer_layers_only",
+                        "msprof_actual_dram_gb_per_step": load_json(d / "03_fusion_plan.json")["metrics"]["full_model_layers_dram_bytes_fused_ref"] / 1e9,
+                        "effective_hbm_bw_util_pct": 55.0,
+                    },
+                },
+            )
+            diag_coupled = diagnose_bottleneck(d, strict_live=True)
+            alerts = diag_coupled.evidence["all_alerts"]
+            self.assertTrue(any(a.startswith("L4:") for a in alerts))
+            self.assertTrue(any(a.startswith("L2:") for a in alerts))
+
 
 if __name__ == "__main__":
     unittest.main()
