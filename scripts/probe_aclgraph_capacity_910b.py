@@ -116,12 +116,8 @@ class _PiecewiseBucketGraphs:
     def _run_pre_attn(self, layer_idx: int) -> None:
         import torch
         import torch.nn.functional as F
-        from musmith_npu.kernels import (
-            apply_rotary_pos_emb,
-            fused_add_rms_norm,
-            get_kernel,
-            rms_norm,
-        )
+        from musmith_npu.attention import apply_rotary_pos_emb, fused_add_rms_norm, rms_norm
+        from musmith_npu.kernels import get_kernel
 
         w = self.worker
         b_bkt = self.b_bkt
@@ -162,8 +158,8 @@ class _PiecewiseBucketGraphs:
         self.q_buf.copy_(q)
 
     def _run_post_attn(self, layer_idx: int) -> None:
+        from musmith_npu.attention import fused_add_rms_norm
         from musmith_npu.dist_utils import all_reduce_sum
-        from musmith_npu.kernels import fused_add_rms_norm
         from enterprise_engine.worker import _forward_moe_regime2
 
         w = self.worker
@@ -189,7 +185,7 @@ class _PiecewiseBucketGraphs:
         self.hidden_buf.copy_(hidden)
 
     def _run_piece(self, piece_idx: int) -> None:
-        from musmith_npu.kernels import fused_add_rms_norm
+        from musmith_npu.attention import fused_add_rms_norm
 
         if piece_idx == 0:
             self._run_pre_attn(0)
@@ -321,6 +317,11 @@ def _run_config_worker(args: argparse.Namespace) -> int:
         worker.kv_pool.clone_prefix_slots(0, [s], prefix_len)
     for s in range(max_target + 2):
         worker._init_slot_mask_after_prefill(s, prefix_len)
+    synchronize(ctx)
+
+    # Flush transient prefill caching-allocator blocks before baseline HBM reading
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        torch.npu.empty_cache()
     synchronize(ctx)
 
     # Baseline resource readings right before capturing any graph
